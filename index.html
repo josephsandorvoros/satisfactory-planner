@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Satisfactory Planner</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel2: #1c2330; --border: #2d333b;
+    --text: #e6edf3; --muted: #8b949e; --accent: #f0a03c; --accent2: #58a6ff;
+    --green: #3fb950; --red: #f85149; --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  header { display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+           background: var(--panel); border-bottom: 1px solid var(--border);
+           position: sticky; top: 0; z-index: 10; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0 12px 0 0; color: var(--accent); white-space: nowrap; }
+  header h1 span { color: var(--muted); font-size: 12px; font-weight: normal; }
+  input, select, button { background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+           border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  input:focus, select:focus { outline: 1px solid var(--accent2); }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent2); }
+  button.primary { background: var(--accent); color: #14181f; border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { filter: brightness(1.1); }
+  button.danger:hover { border-color: var(--red); color: var(--red); }
+  #planName { width: 180px; }
+  .layout { display: flex; gap: 14px; padding: 14px 16px; align-items: flex-start; }
+  aside { width: 330px; flex-shrink: 0; }
+  main { flex: 1; min-width: 0; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+          padding: 12px; margin-bottom: 12px; }
+  .card h2 { margin: 0 0 8px; font-size: 14px; color: var(--accent2); }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  #itemSearch { width: 100%; margin-bottom: 6px; }
+  #itemList { max-height: 260px; overflow-y: auto; border: 1px solid var(--border);
+              border-radius: 6px; background: var(--panel2); }
+  .itemRow { padding: 6px 10px; cursor: pointer; display: flex; justify-content: space-between; gap: 8px;
+             border-bottom: 1px solid var(--border); }
+  .itemRow:hover { background: #232c3d; }
+  .itemRow.sel { background: #2a3550; outline: 1px solid var(--accent2); }
+  .itemRow .b { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .itemRow.handcraft { color: var(--muted); }
+  #rateRow { display: none; gap: 8px; margin-top: 8px; align-items: center; }
+  #rateRow.show { display: flex; }
+  #rateInput { width: 90px; }
+  .reqRow { display: flex; justify-content: space-between; align-items: center; gap: 6px;
+            padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 6px;
+            background: var(--panel2); }
+  .reqRow .rm { color: var(--red); cursor: pointer; background: none; border: none; font-size: 15px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+  .tabs button { padding: 7px 16px; }
+  .tabs button.on { background: var(--accent2); color: #0b1220; border-color: var(--accent2); font-weight: 600; }
+  .node { border: 1px solid var(--border); border-left: 4px solid var(--accent2); border-radius: 8px;
+          background: var(--panel); padding: 8px 12px; margin: 8px 0; }
+  .node.raw { border-left-color: var(--green); }
+  .node.handcraft { border-left-color: var(--muted); }
+  .node-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .node-head .name { font-weight: 600; }
+  .badge { background: var(--panel2); border: 1px solid var(--border); border-radius: 20px;
+           padding: 1px 9px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .badge.rate { color: var(--accent); border-color: var(--accent); }
+  .badge.power { color: var(--purple); }
+  .badge.alt { color: var(--red); border-color: var(--red); }
+  .ing { margin: 3px 0 0 4px; font-size: 13px; }
+  .ing .arrow { color: var(--muted); }
+  .ing.raw { color: var(--green); }
+  .ing.by { color: var(--accent2); }
+  .children { margin-left: 18px; border-left: 1px dashed var(--border); padding-left: 10px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .4px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.total td { border-top: 2px solid var(--accent); font-weight: 600; }
+  .warn { color: var(--red); }
+  .note { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  #plansList .reqRow { cursor: pointer; }
+  .toolbar { display: flex; gap: 6px; flex-wrap: wrap; }
+  select.recipeSel { max-width: 260px; font-size: 12px; padding: 3px 6px; }
+  #toast { position: fixed; bottom: 18px; right: 18px; background: var(--panel2); border: 1px solid var(--accent2);
+           border-radius: 8px; padding: 10px 14px; display: none; z-index: 50; }
+  /* flowchart */
+  #viewFlow { display: flex; flex-direction: column; gap: 6px; }
+  .flownote { color: var(--muted); font-size: 12px; }
+  .flowcanvas { position: relative; background: var(--panel); border: 1px solid var(--border);
+                border-radius: 10px; height: 70vh; overflow: hidden; }
+  #flowSvg { width: 100%; height: 100%; display: block; cursor: grab; }
+  #flowSvg.panning { cursor: grabbing; }
+  .fnode rect { fill: var(--panel2); stroke: var(--accent2); stroke-width: 1.5; }
+  .fnode.raw rect { stroke: var(--green); }
+  .fnode.root rect { stroke: var(--accent); stroke-width: 2.5; }
+  .fnode.term rect { stroke: var(--muted); stroke-dasharray: 4 3; }
+  .fnode.hl rect { stroke-width: 3; }
+  .fnode { cursor: pointer; }
+  .fnode text { fill: var(--text); font-size: 12px; font-weight: 600; }
+  .fnode .sub { fill: var(--muted); font-size: 10.5px; font-weight: normal; }
+  .fedge { fill: none; stroke: #46536a; stroke-width: 1.6; stroke-linejoin: round; }
+  .fglyph { fill: var(--panel2); stroke: var(--accent2); stroke-width: 1.5; }
+  .fedge.by { stroke: var(--purple); stroke-dasharray: 5 4; }
+  .fedge.hl { stroke: var(--accent); stroke-width: 2.6; }
+  .fedge.surplus { stroke: var(--muted); stroke-dasharray: 3 3; }
+  .fsurplus { fill: var(--muted); }
+  #flowRoot.hovering .fseg:not(.hl) { opacity: 0.12; }
+  #flowRoot.hovering .fnode:not(.hl) { opacity: 0.5; }
+  .felabel { fill: var(--muted); font-size: 10px; }
+  .fseg .felabel { opacity: 0; }
+  .fseg.hl .felabel { opacity: 1; }
+  #flowSvg.allabels .felabel { opacity: 1; }
+  .felabel.surplus { opacity: 1; }
+  .flowcontrols { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; z-index: 5; align-items: center; }
+  .flowtoggle { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted);
+                background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; cursor: pointer; }
+  .flowtoggle select { background: var(--panel); color: var(--text); border: 1px solid var(--border);
+                       border-radius: 4px; font-size: 12px; padding: 1px 3px; }
+  .flowdetail { position: absolute; left: 10px; bottom: 10px; max-width: 460px; background: var(--panel2);
+                border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12.5px;
+                display: none; z-index: 5; }
+  .flowdetail .x { float: right; cursor: pointer; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Satisfactory Planner <span id="dataVersion"></span></h1>
+  <input id="planName" placeholder="Plan name" title="Plan name">
+  <button id="saveBtn" class="primary">Save plan</button>
+  <select id="planSelect" title="Load a saved plan"><option value="">Load plan…</option></select>
+  <button id="deletePlanBtn" class="danger" title="Delete selected saved plan">Delete</button>
+  <button id="exportBtn" title="Download plan as JSON">Export</button>
+  <button id="importBtn" title="Import plan JSON">Import</button>
+  <input type="file" id="importFile" accept=".json" style="display:none">
+  <button id="clearBtn" class="danger">Clear</button>
+</header>
+
+<div class="layout">
+  <aside>
+    <div class="card">
+      <h2>Production request</h2>
+      <input id="itemSearch" placeholder="Search item… (e.g. Steel Beam)">
+      <div id="itemList"></div>
+      <div id="rateRow">
+        <input id="rateInput" type="number" min="0" step="any" value="30">
+        <span id="rateUnit" class="muted small">/min</span>
+        <button id="addReqBtn" class="primary">Add to plan</button>
+      </div>
+      <div id="itemWarning" class="small warn" style="margin-top:6px"></div>
+    </div>
+    <div class="card">
+      <h2>Requests in this plan</h2>
+      <div id="reqList" class="muted small">Nothing yet — pick an item above.</div>
+    </div>
+    <div class="card">
+      <h2>Saved plans <span class="muted small">(this browser)</span></h2>
+      <div id="plansList" class="muted small">No saved plans.</div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="tabs">
+      <button id="tabChain" class="on">Production chain</button>
+      <button id="tabFlow">Flowchart</button>
+      <button id="tabSummary">Summary</button>
+      <button id="tabRaw">Raw resources</button>
+    </div>
+    <div id="viewChain" class="muted">Add a production request to see the factory breakdown.</div>
+    <div id="viewFlow" style="display:none">
+      <div class="flownote">Each box = one machine (whole machines, rounded up; excess overflows as a dashed "+N surplus" stub) · each line = one belt run, elbow-routed like pipes · small squares on ports = splitter/merger · hover a machine to trace its belts · "belt labels" shows all rates.</div>
+      <div class="flowcanvas">
+        <div class="flowcontrols">
+          <label class="flowtoggle" title="Standard belt tier — each run shows how many of that belt it needs">belt
+            <select id="beltStd">
+              <option value="0">Auto</option>
+              <option value="1">Mk.1</option>
+              <option value="2">Mk.2</option>
+              <option value="3">Mk.3</option>
+              <option value="4">Mk.4</option>
+              <option value="5">Mk.5</option>
+              <option value="6">Mk.6</option>
+            </select>
+          </label>
+          <label class="flowtoggle" title="Show rate + belt tier on every belt run"><input type="checkbox" id="allLabels"> belt labels</label>
+          <button id="flowZoomIn">+</button>
+          <button id="flowZoomOut">−</button>
+          <button id="flowFit">Fit</button>
+        </div>
+        <svg id="flowSvg"></svg>
+        <div class="flowdetail" id="flowDetail"></div>
+      </div>
+    </div>
+    <div id="viewSummary" style="display:none"></div>
+    <div id="viewRaw" style="display:none"></div>
+  </main>
+</div>
+<div id="toast"></div>
+
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
