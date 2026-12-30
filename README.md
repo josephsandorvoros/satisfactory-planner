@@ -15,7 +15,10 @@ Personal production-chain planner for Satisfactory (game data: 1.1 snapshot, 202
     dashed "+N surplus" stub (matches modular factory builds)
   - one line = one conveyor belt run, routed as right-angle **elbows like pipes**
     (parallel belts stagger their vertical runs so they don't overlap)
-  - small square **splitter/merger glyphs** on machine ports carrying >1 belt
+  - multi-belt ports route through real draggable **splitter/merger nodes**,
+    honoring the build limit of 3 belts per router: bigger ports cascade extra
+    routers (6 inputs → two first-level mergers of 3 → a top merger → machine),
+    and every machine keeps a single belt in and out
   - rates + belt tiers appear on hover, or on all belts via the "belt labels"
     toggle; Miner Mk.2 is the flowchart default for solid resources
   - pan/zoom/fit; click a machine for recipe/rate/power detail
@@ -25,6 +28,8 @@ Personal production-chain planner for Satisfactory (game data: 1.1 snapshot, 202
 - Summary tab: produced/consumed/net per item, machines per building, total power.
 - Raw resources tab: extractor/miner counts per node purity (miners, oil extractors,
   water extractors, resource wells).
+- Power tab: total grid draw at flowchart defaults plus a full generator chain
+  (fuel consumption → generator counts → water draw) with generator/fuel pickers.
 - Multiple production requests per plan; plans save to browser localStorage;
   JSON export/import.
 

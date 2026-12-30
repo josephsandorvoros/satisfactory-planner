@@ -32,6 +32,39 @@ PA_POWER = {  # className -> (min, max, avg) MW — satisfactory.wiki.gg Particl
     'Recipe_Alternate_InstantPlutoniumCell_C': (250, 750, 500),
 }
 
+# Power generators: fuel -> MW output. Verified against satisfactory.wiki.gg and
+# fuel-consumption tables; energy math is internally consistent (Coal generator:
+# 75 MW = 4500 MJ/min / 300 MJ per Coal = 15 Coal/min; Nuclear: 2500 MW =
+# 150000 MJ/min / 750000 MJ per U rod = 0.2 rods/min). Every generator except the
+# Biomass Burner runs at fixed full output; the Biomass Burner throttles its burn
+# rate to match demand. Geothermal Generator (50-600 MW, geology-only) and Alien
+# Power Augmenter (500 MW, fuelless) have no fuel chain and are excluded.
+POWER_GENERATORS = [
+    {'name': 'Biomass Burner', 'mw': 30.0, 'throttles': True, 'water': 0.0, 'fuels': [
+        {'name': 'Solid Biofuel', 'cls': 'Desc_Biofuel_C', 'rate': 4.0, 'fluid': False, 'default': True},
+        {'name': 'Biomass', 'cls': 'Desc_GenericBiomass_C', 'rate': 10.0, 'fluid': False},
+        {'name': 'Mycelia', 'cls': 'Desc_Mycelia_C', 'rate': 90.0, 'fluid': False},
+        {'name': 'Wood', 'cls': 'Desc_Wood_C', 'rate': 18.0, 'fluid': False},
+        {'name': 'Leaves', 'cls': 'Desc_Leaves_C', 'rate': 120.0, 'fluid': False},
+    ]},
+    {'name': 'Coal-Powered Generator', 'mw': 75.0, 'throttles': False, 'water': 45.0, 'fuels': [
+        {'name': 'Coal', 'cls': 'Desc_Coal_C', 'rate': 15.0, 'fluid': False, 'default': True},
+        {'name': 'Compacted Coal', 'cls': 'Desc_CompactedCoal_C', 'rate': 7.143, 'fluid': False},
+        {'name': 'Petroleum Coke', 'cls': 'Desc_PetroleumCoke_C', 'rate': 25.0, 'fluid': False},
+    ]},
+    {'name': 'Fuel-Powered Generator', 'mw': 250.0, 'throttles': False, 'water': 0.0, 'fuels': [
+        {'name': 'Fuel', 'cls': 'Desc_LiquidFuel_C', 'rate': 20.0, 'fluid': True, 'default': True},
+        {'name': 'Turbofuel', 'cls': 'Desc_LiquidTurboFuel_C', 'rate': 7.5, 'fluid': True},
+        {'name': 'Ionized Fuel', 'cls': 'Desc_IonizedFuel_C', 'rate': 3.0, 'fluid': True},
+        {'name': 'Rocket Fuel', 'cls': 'Desc_RocketFuel_C', 'rate': 4.167, 'fluid': True},
+    ]},
+    {'name': 'Nuclear Power Plant', 'mw': 2500.0, 'throttles': False, 'water': 240.0, 'fuels': [
+        {'name': 'Uranium Fuel Rod', 'cls': 'Desc_NuclearFuelRod_C', 'rate': 0.2, 'fluid': False, 'default': True},
+        {'name': 'Plutonium Fuel Rod', 'cls': 'Desc_PlutoniumFuelRod_C', 'rate': 0.1, 'fluid': False},
+        {'name': 'Ficsonium Fuel Rod', 'cls': 'Desc_FicsoniumFuelRod_C', 'rate': 1.0, 'fluid': False},
+    ]},
+]
+
 def base(ic):
     m = re.search(r"([A-Za-z0-9_]+_C)'?$", ic)
     return m.group(1) if m else ic
@@ -127,6 +160,7 @@ def main():
     out = {'items': items, 'recipes': recipes, 'buildings': buildings, 'miners': miners,
            'fluidExtractors': fluid_extractors, 'rawResources': raws,
            'fluidRawTypes': fluid_raw_types, 'belts': belts,
+           'powerGenerators': POWER_GENERATORS,
            'gameVersion': 'Satisfactory 1.1 — data snapshot 2026-12-28'}
 
     with open('data.js', 'w') as f:

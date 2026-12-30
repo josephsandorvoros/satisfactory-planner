@@ -94,11 +94,13 @@
   .fnode.root rect { stroke: var(--accent); stroke-width: 2.5; }
   .fnode.term rect { stroke: var(--muted); stroke-dasharray: 4 3; }
   .fnode.hl rect { stroke-width: 3; }
-  .fnode { cursor: pointer; }
+  .fnode { cursor: grab; }
   .fnode text { fill: var(--text); font-size: 12px; font-weight: 600; }
   .fnode .sub { fill: var(--muted); font-size: 10.5px; font-weight: normal; }
   .fedge { fill: none; stroke: #46536a; stroke-width: 1.6; stroke-linejoin: round; }
   .fglyph { fill: var(--panel2); stroke: var(--accent2); stroke-width: 1.5; }
+  .fnode.router rect { stroke: var(--accent); stroke-dasharray: 4 2; }
+  .fnode.router text { font-size: 9px; }
   .fedge.by { stroke: var(--purple); stroke-dasharray: 5 4; }
   .fedge.hl { stroke: var(--accent); stroke-width: 2.6; }
   .fedge.surplus { stroke: var(--muted); stroke-dasharray: 3 3; }
@@ -163,10 +165,11 @@
       <button id="tabFlow">Flowchart</button>
       <button id="tabSummary">Summary</button>
       <button id="tabRaw">Raw resources</button>
+      <button id="tabPower">Power</button>
     </div>
     <div id="viewChain" class="muted">Add a production request to see the factory breakdown.</div>
     <div id="viewFlow" style="display:none">
-      <div class="flownote">Each box = one machine (whole machines, rounded up; excess overflows as a dashed "+N surplus" stub) · each line = one belt run, elbow-routed like pipes · small squares on ports = splitter/merger · hover a machine to trace its belts · "belt labels" shows all rates.</div>
+      <div class="flownote">Each box = one machine (whole machines, rounded up; excess overflows as a dashed "+N surplus" stub) · each line = one belt run, elbow-routed like pipes · Splitter/Merger routing nodes sit at multi-belt ports (drag them too) · hover a machine to trace its belts · drag any box to reposition it (belts follow; "reset layout" restores auto-arrange) · "belt labels" shows all rates.</div>
       <div class="flowcanvas">
         <div class="flowcontrols">
           <label class="flowtoggle" title="Standard belt tier — each run shows how many of that belt it needs">belt
@@ -184,6 +187,7 @@
           <button id="flowZoomIn">+</button>
           <button id="flowZoomOut">−</button>
           <button id="flowFit">Fit</button>
+          <button id="flowResetLayout" title="Clear manual node positions and re-run auto-layout">reset layout</button>
         </div>
         <svg id="flowSvg"></svg>
         <div class="flowdetail" id="flowDetail"></div>
@@ -191,6 +195,7 @@
     </div>
     <div id="viewSummary" style="display:none"></div>
     <div id="viewRaw" style="display:none"></div>
+    <div id="viewPower" style="display:none"></div>
   </main>
 </div>
 <div id="toast"></div>

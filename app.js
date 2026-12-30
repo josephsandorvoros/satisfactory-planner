@@ -40,9 +40,12 @@ let state = {
   requests: [],            // {itemClass, rate, recipeClass|null}
   overrides: {},           // pathKey -> recipeClass
   beltStd: 0,              // 0 = auto (smallest belt that fits); 1-6 = standard Mk tier
+  nodePositions: {},       // machineId -> {x,y} manual layout overrides (drag boxes)
 };
 let selectedItem = null;
 let activeTab = 'chain';
+let powerGenSel = 1;   // index into D.powerGenerators (0=Biomass, 1=Coal, 2=Fuel, 3=Nuclear)
+let powerFuelSel = 0;  // index into the selected generator's fuel list
 
 const $ = id => document.getElementById(id);
 
@@ -300,6 +303,7 @@ function renderChain() {
   el.querySelectorAll('select.recipeSel').forEach(sel => {
     sel.onchange = () => {
       state.overrides[sel.dataset.path] = sel.value;
+      state.nodePositions = {};
       renderAll();
     };
   });
@@ -350,12 +354,116 @@ function renderRaw() {
     '<div class="note">Extractor counts assume 100% clock and the shown node purity. Water Extractors sit on open water (no purity); oil uses nodes; nitrogen uses resource wells.</div>';
 }
 
+// ---------- power planning ----------
+// Raw-extraction power at the flowchart defaults (Miner Mk.2, standard extractors,
+// normal nodes), added to crafting power for the factory's total draw.
+function rawExtractionPower(rawDemand) {
+  let pw = 0;
+  for (const c of Object.keys(rawDemand)) {
+    const raw = rawByClass[c];
+    const fluidName = raw && D.fluidRawTypes[raw.nodeType];
+    const rate = rawDemand[c];
+    if (fluidName) {
+      const ex = D.fluidExtractors.find(e => e.name === fluidName);
+      if (ex) pw += Math.ceil(rate / ex.rate) * (ex.power || 0);
+    } else {
+      const mk = D.miners[1] || D.miners[0];
+      pw += Math.ceil(rate / mk.rate) * mk.power;
+    }
+  }
+  return pw;
+}
+
+function renderPower() {
+  const el = $('viewPower');
+  const gens = D.powerGenerators || [];
+  if (!gens.length) { el.innerHTML = '<div class="muted">No generator data available.</div>'; return; }
+  const agg = aggregate(buildPlan());
+  const craftPower = agg.power;
+  const extractPower = rawExtractionPower(agg.rawDemand);
+  const demand = craftPower + extractPower;
+
+  const gi = Math.min(powerGenSel, gens.length - 1);
+  const gen = gens[gi];
+  const fi = Math.min(powerFuelSel, gen.fuels.length - 1);
+  const fuel = gen.fuels[fi];
+
+  const units = demand > 0 ? Math.ceil(demand / gen.mw) : 0;
+  const fuelTotal = units * fuel.rate;
+  const waterTotal = units * gen.water;
+  const waterExt = waterTotal > 0 ? Math.ceil(waterTotal / 120) : 0;
+  const rawSolid = rawClasses.has(fuel.cls) && !fuel.fluid;
+  const minerCount = rawSolid && fuelTotal > 0 ? Math.ceil(fuelTotal / 120) : 0;
+
+  const genOpts = gens.map((g, i) =>
+    `<option value="${i}"${i === gi ? ' selected' : ''}>${g.name} &mdash; ${fmt(g.mw)} MW</option>`).join('');
+  const fuelOpts = gen.fuels.map((f, i) =>
+    `<option value="${i}"${i === fi ? ' selected' : ''}>${f.name} &mdash; ${fmt(f.rate)} ${f.fluid ? 'm³' : 'items'}/min each</option>`).join('');
+
+  const cmpRows = gens.map(g => {
+    const df = g.fuels.find(f => f.default) || g.fuels[0];
+    const u = demand > 0 ? Math.ceil(demand / g.mw) : 0;
+    const ft = u * df.rate, wt = u * g.water;
+    const we = wt > 0 ? Math.ceil(wt / 120) : 0;
+    return `<tr>
+      <td>${g.name}${g.throttles ? ' <span class="muted small">(throttles)</span>' : ''}</td>
+      <td class="num">${fmt(g.mw)} MW</td>
+      <td class="num">${demand > 0 ? u : '&mdash;'}</td>
+      <td class="num">${demand > 0 ? `${fmt(ft)} ${df.name}/min` : '&mdash;'}</td>
+      <td class="num">${wt > 0 ? `${fmt(wt)} m³/min` : '&mdash;'}</td>
+      <td class="num">${we > 0 ? `${we} Water Ext.` : '&mdash;'}</td>
+    </tr>`;
+  }).join('');
+
+  let detail = '';
+  if (demand > 0) {
+    detail = `<table>
+      <tr><th>Generators needed</th><td class="num">${units} × ${gen.name}</td></tr>
+      <tr><th>Fuel consumption</th><td class="num">${fmt(fuelTotal)} ${fuel.name}${fuel.fluid ? ' m³' : ''}/min</td></tr>
+      ${gen.water > 0 ? `<tr><th>Water consumption</th><td class="num">${fmt(waterTotal)} m³/min &rarr; ${waterExt} Water Extractor${waterExt !== 1 ? 's' : ''} (120/min)</td></tr>` : ''}
+      ${minerCount > 0 ? `<tr><th>Fuel mining</th><td class="num">${minerCount} × Miner Mk.2 (120/min) to mine ${fmt(fuelTotal)} ${fuel.name}/min</td></tr>` : ''}
+    </table>`;
+  }
+
+  const notes = [];
+  if (gen.throttles) notes.push('Biomass Burner throttles its burn rate to match demand, so the count covers the load but burners can run below full output.');
+  if (fuel.fluid) notes.push(`${fuel.name} is a refined fluid &mdash; plan its refinery/extraction chain in the Production chain tab.`);
+  else if (!rawSolid) notes.push(`${fuel.name} is crafted, not mined &mdash; plan its production chain in the Production chain tab.`);
+  notes.push('Total draw = crafting machines + miners/extractors (Miner Mk.2, standard extractors, normal nodes); Resource Well pressurizers (150 MW each) are not counted.');
+
+  el.innerHTML = `
+    <div class="card"><h2>Power demand</h2>
+      <div>${demand > 0
+        ? `Factory draws <b>${fmtPower(demand)}</b> &mdash; ${fmtPower(craftPower)} crafting + ${fmtPower(extractPower)} extraction. Size generation to cover it.`
+        : 'Add production requests and the factory&rsquo;s total draw appears here. Generators feed the grid; your machines draw from it.'}</div>
+    </div>
+    <div class="card"><h2>Generator plan</h2>
+      <div style="display:flex; gap:16px; flex-wrap:wrap; margin-bottom:10px;">
+        <label>Generator<br><select id="powerGenSel">${genOpts}</select></label>
+        <label>Fuel<br><select id="powerFuelSel">${fuelOpts}</select></label>
+      </div>
+      ${detail || '<div class="muted">No power demand yet &mdash; add a production request to size generators.</div>'}
+      <div class="note">${notes.join(' ')}</div>
+    </div>
+    <div class="card"><h2>All generators <span class="muted small">(default fuel)</span></h2>
+      <table>
+        <tr><th>Generator</th><th class="num">Each</th><th class="num">Needed</th><th class="num">Fuel total</th><th class="num">Water total</th><th class="num">Water Ext.</th></tr>
+        ${cmpRows}
+      </table>
+      <div class="note">Geothermal Generators (50&ndash;600 MW, geology-dependent) and Alien Power Augmenters (500 MW, fuelless) aren&rsquo;t fuel-planned. Coal and Nuclear generators also draw water.</div>
+    </div>`;
+
+  $('powerGenSel').onchange = e => { powerGenSel = +e.target.value; powerFuelSel = 0; renderPower(); };
+  $('powerFuelSel').onchange = e => { powerFuelSel = +e.target.value; renderPower(); };
+}
+
 function renderAll() {
   renderRequests();
   renderChain();
   renderSummary();
   renderRaw();
   if (activeTab === 'flow') renderFlow();
+  if (activeTab === 'power') renderPower();
 }
 
 // ---------- flowchart (DAG view) ----------
@@ -635,6 +743,7 @@ function buildMachineGraph() {
 }
 
 const MH = { W: 178, H: 46, COL: 290, GAP: 26 };
+const ROUT = { W: 48, H: 30 }; // splitter/merger routing node size
 
 function machineLayout(graph) {
   const { machines, streams } = graph;
@@ -702,68 +811,347 @@ function flowNodeClass(n) {
   return 'fnode';
 }
 
-function renderFlow() {
+function renderFlow(refit = true) {
   const svg = $('flowSvg');
   $('flowDetail').style.display = 'none';
   if (!state.requests.length) { svg.innerHTML = ''; flowGraph = null; return; }
   flowGraph = machineLayout(buildMachineGraph());
+  // Manual layout: dragged node positions (keyed by machine id) override auto-layout
+  if (state.nodePositions && Object.keys(state.nodePositions).length) {
+    flowGraph.machines.forEach(m => {
+      const p = state.nodePositions[m.id];
+      if (p && isFinite(p.x) && isFinite(p.y)) { m.x = p.x; m.y = p.y; }
+    });
+  }
   const { machines, streams, surplus } = flowGraph;
   const byId = new Map(machines.map(m => [m.id, m]));
 
-  // Pipe-style elbow runs: out horizontally, turn inside the column gap, turn into
-  // the target. Parallel belts stagger their vertical runs so they don't overlap.
+  // Splitter/merger routing nodes with build capacity: one splitter fans out to at
+  // most 3 belts and one merger takes at most 3 — the machine keeps a single belt
+  // in and out, and a port carrying more cascades extra routers. machine -> top
+  // splitter -> sub-splitters -> consumers (≤3 out each); producers -> first-level
+  // mergers -> top merger -> machine (≤3 in each). Positions persist with the plan
+  // (nodePositions), keyed by router id ('S:<m>', 'S:<m>#1', 'G:<m>', …).
+  const RW = ROUT.W, RH = ROUT.H, RCG = 6; // router size + stack clearance
+  const outLinks = new Map(), inLinks = new Map();
+  streams.forEach(st => st.links.forEach(l => {
+    if (!outLinks.has(l.prod)) outLinks.set(l.prod, []);
+    outLinks.get(l.prod).push(l);
+    if (!inLinks.has(l.cons)) inLinks.set(l.cons, []);
+    inLinks.get(l.cons).push(l);
+  }));
+
+  // Output distribution tree: a splitter with n > 3 consumers keeps 3-f direct and
+  // passes f belts to sub-splitters (f = ceil((n-3)/2), capped at 3, recursing for
+  // very large ports). n = 6 -> top(1 direct) + sub(3) + sub(2).
+  const splitTree = links => {
+    if (links.length <= 3) return { direct: links, children: [] };
+    const f = Math.min(3, Math.ceil((links.length - 3) / 2));
+    const res = links.slice(3 - f);
+    const per = Math.ceil(res.length / f);
+    const children = [];
+    for (let i = 0; i < f; i++) {
+      const chunk = res.slice(i * per, Math.min(res.length, (i + 1) * per));
+      if (chunk.length) children.push(splitTree(chunk));
+    }
+    return { direct: links.slice(0, 3 - f), children };
+  };
+  // Input merge tree: each merger takes at most 3 belts and levels stack up until a
+  // single belt remains — 6 -> A(3) + B(3) -> C(A,B) -> machine, like the real build.
+  const mergeTree = links => {
+    if (links.length <= 3) return { leaves: links };
+    const k = Math.min(3, Math.ceil(links.length / 3));
+    const per = Math.ceil(links.length / k);
+    const children = [];
+    for (let i = 0; i < k; i++) {
+      const chunk = links.slice(i * per, Math.min(links.length, (i + 1) * per));
+      if (chunk.length) children.push(mergeTree(chunk));
+    }
+    return { children };
+  };
+
+  const routers = [];
+  const routerById = new Map();
+  const addRouter = r => { routers.push(r); routerById.set(r.id, r); return r; };
+  const posOf = id => {
+    const p = state.nodePositions[id];
+    return p && isFinite(p.x) && isFinite(p.y) ? p : null;
+  };
+  const passSegs = [], upSegs = []; // router-to-router belts, built after placement
+
+  machines.forEach(m => {
+    const ol = outLinks.get(m.id) || [], il = inLinks.get(m.id) || [];
+    if (ol.length > 1) {
+      const root = addRouter({ id: 'S:' + m.id, type: 'split', machineId: m.id, m, parent: null });
+      let cnt = 0;
+      const grow = (node, parent) => {
+        node.total = node.direct.reduce((t, l) => t + l.give, 0);
+        node.direct.forEach(l => { l.exitFrom = parent.id; });
+        node.children.forEach(ch => {
+          const r = addRouter({ id: `S:${m.id}#${++cnt}`, type: 'split', machineId: m.id, m, parent });
+          grow(ch, r);
+          node.total += ch.total;
+          r.total = ch.total;
+          passSegs.push({ a: parent, b: r });
+        });
+      };
+      grow(splitTree(ol), root);
+    }
+    if (il.length > 1) {
+      const root = addRouter({ id: 'G:' + m.id, type: 'merge', machineId: m.id, m, parent: null });
+      let cnt = 0;
+      const grow = (node, parent) => {
+        if (node.leaves) {
+          node.leaves.forEach(l => { l.enterTo = parent.id; });
+          node.total = node.leaves.reduce((t, l) => t + l.give, 0);
+        } else {
+          node.total = 0;
+          node.children.forEach(ch => {
+            const r = addRouter({ id: `G:${m.id}#${++cnt}`, type: 'merge', machineId: m.id, m, parent });
+            grow(ch, r);
+            node.total += ch.total;
+            upSegs.push({ a: r, b: parent });
+          });
+        }
+      };
+      grow(mergeTree(il), root);
+    }
+  });
+
+  // Placement: top routers sit at the machine port; sub-routers stack above/below
+  // their parent in the same corridor band with 6px clearance, greedily taking the
+  // first free slot so cascade nodes never overlap each other or port routers.
+  const bands = { split: [], merge: [] };
+  const findSlot = (anchorY, band) => {
+    const step = RH + RCG;
+    const hit = y => band.some(o => y < o.bot + RCG && o.top < y + RH + RCG);
+    for (let d = 1; d <= 40; d++) {
+      const up = anchorY - d * step, down = anchorY + d * step;
+      if (!hit(up)) return up;
+      if (!hit(down)) return down;
+    }
+    // Dense corridor: walk past the grid until a free slot appears (never collide)
+    let y = anchorY + 40 * step;
+    while (hit(y)) y += step;
+    return y;
+  };
+  machines.forEach(m => {
+    const rs = routerById.get('S:' + m.id), rm = routerById.get('G:' + m.id);
+    if (rs) {
+      const p = posOf(rs.id);
+      rs.x = p ? p.x : m.x + MH.W + 5;
+      rs.y = p ? p.y : m.y + MH.H / 2 - RH / 2;
+      bands.split.push({ top: rs.y, bot: rs.y + RH });
+    }
+    if (rm) {
+      const p = posOf(rm.id);
+      rm.x = p ? p.x : m.x - RW - 5;
+      rm.y = p ? p.y : m.y + MH.H / 2 - RH / 2;
+      bands.merge.push({ top: rm.y, bot: rm.y + RH });
+    }
+  });
+  routers.forEach(r => {
+    if (!r.parent) return;
+    const band = r.type === 'split' ? bands.split : bands.merge;
+    const p = posOf(r.id);
+    r.x = r.parent.x;
+    r.y = p ? p.y : findSlot(r.parent.y, band);
+    band.push({ top: r.y, bot: r.y + RH });
+  });
+  flowGraph.routers = routers;
+
+  // Belt runs: consumer/producer belts elbow from the router that owns them (or the
+  // machine port when there is no router); router-to-router pass belts are short
+  // vertical runs carrying the subtree total.
   const segs = [];
   streams.forEach(st => {
     const unit = unitOf(st.kind === 'ingredient' ? st.prodItem : st.consItem);
     st.links.forEach(l => {
-      const a = byId.get(l.prod), b = byId.get(l.cons);
+      const o = l.exitFrom ? routerById.get(l.exitFrom) : null;
+      const e = l.enterTo ? routerById.get(l.enterTo) : null;
+      const pm = byId.get(l.prod), cm = byId.get(l.cons);
+      const hl = [l.prod, l.cons];
+      if (o) hl.push(o.id);
+      if (e) hl.push(e.id);
       segs.push({
-        hl: `${l.prod} ${l.cons}`, p: l.prod, c: l.cons,
-        x1: a.x + MH.W, y1: a.y + MH.H / 2,
-        x2: b.x, y2: b.y + MH.H / 2,
+        hl: hl.join(' '), p: l.prod, c: l.cons,
+        x1: o ? o.x + RW : pm.x + MH.W, y1: o ? o.y + RH / 2 : pm.y + MH.H / 2,
+        x2: e ? e.x : cm.x, y2: e ? e.y + RH / 2 : cm.y + MH.H / 2,
         give: l.give, unit, by: st.kind === 'byproduct',
+        sh: o ? o.id : 'o:' + l.prod,
+        th: e ? e.id : 'i:' + l.cons,
       });
     });
   });
-  const gapCount = new Map(), gapSeen = new Map();
+  passSegs.forEach(({ a, b }) => {
+    const down = b.y > a.y;
+    segs.push({
+      hl: [a.machineId, a.id, b.id].join(' '), p: a.machineId, c: b.id,
+      x1: a.x + RW / 2, y1: down ? a.y + RH : a.y,
+      x2: b.x + RW / 2, y2: down ? b.y : b.y + RH,
+      give: b.total, unit: unitOf(a.m.itemClass), by: false, vr: true,
+      sh: a.id, th: b.id,
+    });
+  });
+  upSegs.forEach(({ a, b }) => {
+    const down = b.y > a.y;
+    segs.push({
+      hl: [a.machineId, a.id, b.id].join(' '), p: a.id, c: b.id,
+      x1: a.x + RW / 2, y1: down ? a.y + RH : a.y,
+      x2: b.x + RW / 2, y2: down ? b.y : b.y + RH,
+      give: a.total, unit: unitOf(a.m.itemClass), by: false, vr: true,
+      sh: a.id, th: b.id,
+    });
+  });
+  // Trunk belts: machine -> top splitter carries the machine's total output;
+  // top merger -> machine carries the machine's total input — one belt each.
+  routers.forEach(r => {
+    if (r.parent) return;
+    const m = r.m;
+    if (r.type === 'split') {
+      const tot = (outLinks.get(m.id) || []).reduce((t, l) => t + l.give, 0);
+      segs.push({ hl: `${m.id} ${r.id}`, p: m.id, c: r.id,
+        x1: m.x + MH.W, y1: m.y + MH.H / 2, x2: r.x, y2: r.y + RH / 2,
+        give: tot, unit: unitOf(m.itemClass), by: false, sh: 'o:' + m.id, th: r.id });
+    } else {
+      const tot = (inLinks.get(m.id) || []).reduce((t, l) => t + l.give, 0);
+      segs.push({ hl: `${r.id} ${m.id}`, p: r.id, c: m.id,
+        x1: r.x + RW, y1: r.y + RH / 2, x2: m.x, y2: m.y + MH.H / 2,
+        give: tot, unit: unitOf(m.itemClass), by: false, sh: r.id, th: 'i:' + m.id });
+    }
+  });
+
+  flowGraph.segs = segs; // belt runs, for hover tooling and tests
+
+  // Fan belts across their port edges — one slice per belt, ordered by where the
+  // belt goes — so parallel runs leave at distinct heights instead of stacking
+  // collinearly at splitters, mergers and multi-belt machine ports.
+  const fanGeom = key => {
+    if (key[0] === 'S' || key[0] === 'G') {
+      const r = routerById.get(key);
+      return r ? { x: key[0] === 'S' ? r.x + RW : r.x, y: r.y, h: RH } : null;
+    }
+    const m = byId.get(key.slice(2));
+    return m ? { x: key[0] === 'o' ? m.x + MH.W : m.x, y: m.y, h: MH.H } : null;
+  };
+  const groupFan = (keySel, setY, farY) => {
+    const groups = new Map();
+    segs.forEach((s, idx) => {
+      if (s.vr) return; // vertical pass belts keep their fixed endpoints
+      const k = keySel(s);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(idx);
+    });
+    groups.forEach((idxs, k) => {
+      if (idxs.length < 2) return;
+      const g = fanGeom(k);
+      if (!g) return;
+      idxs.sort((a, b) => farY(segs[a]) - farY(segs[b]));
+      const n = idxs.length;
+      idxs.forEach((idx, i) => { setY(segs[idx], g.y + (i + 0.5) * g.h / n); });
+    });
+  };
+  groupFan(s => s.sh, (s, y) => { s.y1 = y; }, s => s.y2);
+  groupFan(s => s.th, (s, y) => { s.y2 = y; }, s => s.y1);
+
+  // Stagger vertical runs inside each corridor. The span shrinks for short
+  // corridors (splitter -> next column) so runs stay out of machine/router boxes.
+  const gapCount = new Map(), gapSeen = new Map(), gapSpan = new Map();
   segs.forEach(s => {
+    if (s.vr) { s.mx = s.x1; return; } // vertical pass belt: stays straight
     s.gap = Math.round((s.x1 + s.x2) / 2);
     gapCount.set(s.gap, (gapCount.get(s.gap) || 0) + 1);
+    const w = Math.abs(s.x2 - s.x1);
+    gapSpan.set(s.gap, Math.min(gapSpan.get(s.gap) ?? Infinity, w));
   });
-  const span = Math.min(90, MH.COL - MH.W - 24);
+  const MAXSPAN = Math.min(90, MH.COL - MH.W - 24);
   segs.forEach(s => {
+    if (s.vr) return;
     const cnt = gapCount.get(s.gap);
     const i = gapSeen.get(s.gap) || 0;
     gapSeen.set(s.gap, i + 1);
+    const span = Math.max(0, Math.min(MAXSPAN, gapSpan.get(s.gap) - 10));
     const step = cnt > 1 ? span / cnt : 0;
     s.mx = s.gap - span / 2 + step * (i + 0.5);
   });
+  // Separate vertical runs whose stagger buckets (from different gaps) collided
+  const byMx = [...segs].filter(s => !s.vr).sort((a, b) => a.mx - b.mx);
+  for (let i = 1; i < byMx.length; i++) {
+    const a = byMx[i - 1], b = byMx[i];
+    if (b.mx - a.mx < 2.5) {
+      const aT = Math.min(a.y1, a.y2), aB = Math.max(a.y1, a.y2);
+      const bT = Math.min(b.y1, b.y2), bB = Math.max(b.y1, b.y2);
+      if (aT < bB && bT < aB) b.mx += 2.5 - (b.mx - a.mx);
+    }
+  }
 
-  const segHtml = segs.map(s => {
+  // Circuit-diagram hops: where a vertical run crosses another belt's horizontal
+  // run, the vertical one gets a little semicircle bend marking "passes over".
+  const HR = 4.5;
+  const polys = segs.map(s => s.y1 === s.y2
+    ? [[s.x1, s.y1], [s.x2, s.y2]]
+    : [[s.x1, s.y1], [s.mx, s.y1], [s.mx, s.y2], [s.x2, s.y2]]);
+  const segX = (p1, p2, p3, p4) => {
+    const d1x = p2[0] - p1[0], d1y = p2[1] - p1[1];
+    const d2x = p4[0] - p3[0], d2y = p4[1] - p3[1];
+    const den = d1x * d2y - d1y * d2x;
+    if (Math.abs(den) < 1e-9) return null;
+    const ex = p3[0] - p1[0], ey = p3[1] - p1[1];
+    const t = (ex * d2y - ey * d2x) / den;
+    const u = (ex * d1y - ey * d1x) / den;
+    if (t < 0.03 || t > 0.97 || u < 0.03 || u > 0.97) return null;
+    return [p1[0] + t * d1x, p1[1] + t * d1y];
+  };
+  const hops = segs.map(() => []);
+  for (let i = 0; i < segs.length; i++) {
+    for (let j = i + 1; j < segs.length; j++) {
+      const A = polys[i], B = polys[j];
+      for (let a = 0; a < A.length - 1; a++) {
+        for (let b = 0; b < B.length - 1; b++) {
+          const pt = segX(A[a], A[a + 1], B[b], B[b + 1]);
+          if (!pt) continue;
+          const aV = A[a][0] === A[a + 1][0];
+          const bV = B[b][0] === B[b + 1][0];
+          if (aV && !bV) hops[i].push({ seg: a, y: pt[1] });
+          else if (bV && !aV) hops[j].push({ seg: b, y: pt[1] });
+        }
+      }
+    }
+  }
+  const hopPathD = (s, hs) => {
+    if (s.y1 === s.y2) return `M${s.x1},${s.y1} L${s.x2},${s.y2}`;
+    const down = s.y2 > s.y1;
+    const list = (hs || []).filter(h => h.seg === 1).sort((p, q) => down ? p.y - q.y : q.y - p.y);
+    let d = `M${s.x1},${s.y1} L${s.mx},${s.y1}`;
+    let cur = s.y1;
+    list.forEach(h => {
+      if (Math.abs(h.y - cur) < 2 * HR + 1.5) return; // too close to the previous hop
+      const pre = h.y - HR * (down ? 1 : -1);
+      const post = h.y + HR * (down ? 1 : -1);
+      d += ` L${s.mx},${pre}`;
+      d += ` A${HR},${HR} 0 0,${down ? 1 : 0} ${s.mx},${post}`;
+      cur = post;
+    });
+    d += ` L${s.mx},${s.y2} L${s.x2},${s.y2}`;
+    return d;
+  };
+
+  const segHtml = segs.map((s, i) => {
     const cls = 'fedge' + (s.by ? ' by' : '');
-    const d = `M${s.x1},${s.y1} L${s.mx},${s.y1} L${s.mx},${s.y2} L${s.x2},${s.y2}`;
+    const d = hopPathD(s, hops[i]);
     const ly = (s.y1 === s.y2 ? s.y1 - 6 : (s.y1 + s.y2) / 2) - 5;
     return `<g class="fseg" data-hl="${s.hl}">` +
       `<path class="${cls}" d="${d}"/>` +
       `<text class="felabel" x="${s.mx}" y="${ly}" text-anchor="middle">${fmt(s.give)} ${s.unit} · ${beltLabel(s.give)}</text></g>`;
   });
 
-  // Splitter/merger glyphs on machine ports carrying more than one belt
-  const outDeg = new Map(), inDeg = new Map();
-  segs.forEach(s => {
-    outDeg.set(s.p, (outDeg.get(s.p) || 0) + 1);
-    inDeg.set(s.c, (inDeg.get(s.c) || 0) + 1);
-  });
-  const glyphHtml = machines.map(m => {
-    const cy = m.y + MH.H / 2;
-    let g = '';
-    if ((outDeg.get(m.id) || 0) > 1) {
-      g += `<rect class="fglyph" x="${m.x + MH.W - 2}" y="${cy - 6}" width="12" height="12" rx="2"><title>Splitter → ${outDeg.get(m.id)} belts</title></rect>`;
-    }
-    if ((inDeg.get(m.id) || 0) > 1) {
-      g += `<rect class="fglyph" x="${m.x - 10}" y="${cy - 6}" width="12" height="12" rx="2"><title>Merger ← ${inDeg.get(m.id)} belts</title></rect>`;
-    }
-    return g;
+  // Draggable splitter/merger routing nodes
+  const routerHtml = routers.map(r => {
+    const label = r.type === 'split' ? 'Splitter' : 'Merger';
+    return `<g class="fnode router ${r.type}" data-m="${r.id}" transform="translate(${r.x},${r.y})">
+      <rect width="${RW}" height="${RH}" rx="6"/>
+      <text x="${RW / 2}" y="${RH / 2 + 4}" text-anchor="middle">${label}</text>
+    </g>`;
   }).join('');
 
   // Surplus stubs: output that never rejoins the line (dashed, always labeled)
@@ -777,8 +1165,8 @@ function renderFlow() {
   });
 
   const nodeHtml = machines.map(machineBox).join('');
-  svg.innerHTML = `<g id="flowRoot">${segHtml.join('')}${glyphHtml}${nodeHtml}</g>`;
-  flowFit();
+  svg.innerHTML = `<g id="flowRoot">${segHtml.join('')}${routerHtml}${nodeHtml}</g>`;
+  if (refit) flowFit(); else applyFlowView();
   wireFlow(svg);
 }
 
@@ -808,9 +1196,13 @@ function machineBox(m) {
 
 function flowBBox() {
   const ms = flowGraph.machines;
+  const rs = flowGraph.routers || [];
+  const xs = ms.map(m => m.x).concat(rs.map(r => r.x));
+  const ys = ms.map(m => m.y).concat(rs.map(r => r.y));
   return {
-    minX: Math.min(...ms.map(m => m.x)), minY: Math.min(...ms.map(m => m.y)),
-    maxX: Math.max(...ms.map(m => m.x)) + MH.W, maxY: Math.max(...ms.map(m => m.y)) + MH.H,
+    minX: Math.min(...xs), minY: Math.min(...ys),
+    maxX: Math.max(...ms.map(m => m.x + MH.W), ...rs.map(r => r.x + ROUT.W)),
+    maxY: Math.max(...ms.map(m => m.y + MH.H), ...rs.map(r => r.y + ROUT.H)),
   };
 }
 
@@ -833,6 +1225,43 @@ function applyFlowView() {
   const g = $('flowRoot');
   if (g) g.setAttribute('transform',
     `translate(${flowView.x},${flowView.y}) scale(${flowView.k})`);
+}
+
+// ---------- manual node dragging ----------
+let flowDrag = null;   // {id, startX, startY, startCX, startCY, moved}
+let flowDragRaf = null;
+function flowNodeById(id) {
+  if (!flowGraph) return null;
+  return flowGraph.machines.find(x => x.id === id) ||
+         (flowGraph.routers || []).find(r => r.id === id) || null;
+}
+function startFlowDrag(e, id) {
+  if (e.button !== 0 || !flowGraph) return;
+  const m = flowNodeById(id);
+  if (!m) return;
+  e.preventDefault();
+  flowDrag = { id, startX: m.x, startY: m.y, startCX: e.clientX, startCY: e.clientY, moved: false };
+}
+function flowDragMove(e) {
+  if (!flowDrag || !flowGraph) return;
+  const m = flowNodeById(flowDrag.id);
+  if (!m) { flowDrag = null; return; }
+  const k = flowView.k || 1;
+  const dx = (e.clientX - flowDrag.startCX) / k;
+  const dy = (e.clientY - flowDrag.startCY) / k;
+  if (!flowDrag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return; // a click, not a drag
+  flowDrag.moved = true;
+  state.nodePositions[flowDrag.id] = { x: flowDrag.startX + dx, y: flowDrag.startY + dy };
+  if (!flowDragRaf) {
+    flowDragRaf = requestAnimationFrame(() => { flowDragRaf = null; renderFlow(false); });
+  }
+}
+function flowDragEnd() {
+  if (!flowDrag) return;
+  const moved = flowDrag.moved;
+  flowDrag = null;
+  if (flowDragRaf) { cancelAnimationFrame(flowDragRaf); flowDragRaf = null; }
+  if (moved) renderFlow(false);
 }
 
 let flowWired = false;
@@ -888,6 +1317,13 @@ function wireFlow(svg) {
       state.beltStd = parseInt(e.target.value, 10) || 0;
       if (activeTab === 'flow') renderFlow();
     };
+    window.addEventListener('mousemove', flowDragMove);
+    window.addEventListener('mouseup', flowDragEnd);
+    $('flowResetLayout').onclick = () => {
+      state.nodePositions = {};
+      renderFlow(true);
+      toast('Layout reset to auto-arrange');
+    };
   }
   // machine nodes are recreated each render — re-attach their listeners
   const root = $('flowRoot');
@@ -904,14 +1340,24 @@ function wireFlow(svg) {
       root.querySelectorAll('.fnode.hl').forEach(el => el.classList.remove('hl'));
       root.querySelectorAll('.fseg.hl').forEach(el => el.classList.remove('hl'));
     });
+    g.addEventListener('mousedown', e => startFlowDrag(e, id));
     g.addEventListener('click', () => showFlowDetail(id));
   });
 }
 
 function showFlowDetail(mid) {
   const m = flowGraph.machines.find(x => x.id === mid);
-  if (!m) return;
+  const r = (flowGraph.routers || []).find(x => x.id === mid);
+  if (!m && !r) return;
   const el = $('flowDetail');
+  if (r && !m) {
+    const mm = flowGraph.machines.find(x => x.id === r.machineId);
+    el.innerHTML = `<strong>${r.type === 'split' ? 'Splitter' : 'Merger'}</strong><br>` +
+      `<span class="muted">Routing node for ${mm ? itemName(mm.itemClass) : 'this machine'} — drag to reposition; belts connect through it.</span>`;
+    el.style.display = 'block';
+    $('flowDetailX').onclick = () => { el.style.display = 'none'; };
+    return;
+  }
   const name = itemName(m.itemClass);
   let html = `<strong>${name}${m.count > 1 ? ' #' + (m.idx + 1) : ''}</strong> <span class="x" id="flowDetailX">✕</span><br>`;
   if (m.recipe) {
@@ -945,19 +1391,23 @@ function setTab(tab) {
   $('tabFlow').classList.toggle('on', tab === 'flow');
   $('tabSummary').classList.toggle('on', tab === 'summary');
   $('tabRaw').classList.toggle('on', tab === 'raw');
+  $('tabPower').classList.toggle('on', tab === 'power');
   $('viewChain').style.display = tab === 'chain' ? '' : 'none';
   $('viewFlow').style.display = tab === 'flow' ? '' : 'none';
   $('viewSummary').style.display = tab === 'summary' ? '' : 'none';
   $('viewRaw').style.display = tab === 'raw' ? '' : 'none';
+  $('viewPower').style.display = tab === 'power' ? '' : 'none';
   if (tab === 'chain') renderChain();
   if (tab === 'flow') renderFlow();
   if (tab === 'summary') renderSummary();
   if (tab === 'raw') renderRaw();
+  if (tab === 'power') renderPower();
 }
 $('tabChain').onclick = () => setTab('chain');
 $('tabFlow').onclick = () => setTab('flow');
 $('tabSummary').onclick = () => setTab('summary');
 $('tabRaw').onclick = () => setTab('raw');
+$('tabPower').onclick = () => setTab('power');
 
 // ---------- item picker ----------
 $('itemSearch').addEventListener('input', renderItems);
@@ -971,6 +1421,7 @@ $('addReqBtn').onclick = () => {
   if (!(rate > 0)) { toast('Enter a rate greater than 0'); return; }
   state.requests.push({ itemClass: selectedItem, rate, recipeClass: null });
   state.overrides = {};
+  state.nodePositions = {};
   renderAll();
   toast(`Added ${itemName(selectedItem)} @ ${fmt(rate)} ${unitOf(selectedItem)}`);
 };
@@ -1001,7 +1452,7 @@ function refreshPlanUI() {
 function savePlan() {
   const name = $('planName').value.trim() || 'Untitled';
   const plans = loadPlans();
-  plans[name] = { requests: state.requests, overrides: state.overrides, beltStd: state.beltStd, savedAt: Date.now() };
+  plans[name] = { requests: state.requests, overrides: state.overrides, beltStd: state.beltStd, nodePositions: state.nodePositions, savedAt: Date.now() };
   savePlans(plans);
   state.planName = name;
   refreshPlanUI();
@@ -1015,6 +1466,7 @@ function loadPlan(name) {
   state.requests = p.requests || [];
   state.overrides = p.overrides || {};
   state.beltStd = p.beltStd || 0;
+  state.nodePositions = p.nodePositions || {};
   $('beltStd').value = String(state.beltStd);
   $('planName').value = name;
   state.planName = name;
@@ -1036,6 +1488,7 @@ $('deletePlanBtn').onclick = () => {
 $('clearBtn').onclick = () => {
   state.requests = [];
   state.overrides = {};
+  state.nodePositions = {};
   renderAll();
 };
 
@@ -1043,6 +1496,7 @@ $('exportBtn').onclick = () => {
   const blob = new Blob([JSON.stringify({
     app: 'satisfactory-planner', version: 1, gameVersion: D.gameVersion,
     planName: state.planName, requests: state.requests, overrides: state.overrides, beltStd: state.beltStd,
+    nodePositions: state.nodePositions,
   }, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -1062,6 +1516,7 @@ $('importFile').onchange = e => {
       state.requests = j.requests;
       state.overrides = j.overrides || {};
       state.beltStd = j.beltStd || 0;
+      state.nodePositions = j.nodePositions || {};
       $('beltStd').value = String(state.beltStd);
       $('planName').value = j.planName || 'Imported';
       state.planName = j.planName || 'Imported';
