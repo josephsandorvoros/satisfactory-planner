@@ -40,7 +40,7 @@ let state = {
   requests: [],            // {itemClass, rate, recipeClass|null}
   overrides: {},           // pathKey -> recipeClass
   beltStd: 0,              // 0 = auto (smallest belt that fits); 1-6 = standard Mk tier
-  nodePositions: {},       // machineId -> {x,y} manual layout overrides (drag boxes)
+  nodePositions: {},       // 'B:' + item -> {x,y} in grid cells, for blocks the user dragged
 };
 let selectedItem = null;
 let activeTab = 'chain';
@@ -467,7 +467,6 @@ function renderAll() {
 }
 
 // ---------- flowchart (DAG view) ----------
-const FLOW = { W: 185, H: 58, COL: 270, ROW: 82, GAP: 24 };
 let flowView = { x: 0, y: 0, k: 1 };
 let flowGraph = null;
 
@@ -603,607 +602,189 @@ function extractorFor(n) {
   return { rate: mk.rate, label: mk.name || 'Miner Mk.2', power: mk.power };
 }
 
-// Expand the logical DAG into individual machines + conveyor-belt edges:
-// one node per physical machine, one edge per belt segment. Consumer demand is
-// filled greedily from producer machines in order, so e.g. a 60/min miner belt
-// feeds two 30/min smelters as two separate belt edges.
-function buildMachineGraph() {
-  const logical = buildDAG();
-  const machines = [];
-  const edges = [];
-  let seq = 0;
-
-  logical.nodes.forEach(n => {
-    n.machineList = [];
-    const add = (m) => { machines.push(m); n.machineList.push(m); };
+// One group per item in the plan: its machines, what they consume and what leaves.
+// Requested items also get an "output" group so the finished line leads somewhere.
+function buildFlowGroups() {
+  const { nodes, edges } = buildDAG();
+  const live = new Map(nodes.filter(n => n.demand > 1e-9).map(n => [n.itemClass, n]));
+  const groups = [];
+  live.forEach(n => {
+    const g = { id: n.itemClass, itemClass: n.itemClass, recipe: null, isRoot: n.isRoot, demand: n.demand,
+      count: 1, rate: 0, power: 0, label: 'no factory recipe', inputs: [], spare: 0,
+      outs: [{ item: n.itemClass, rate: n.demand }] };
     if (rawClasses.has(n.itemClass)) {
       const ex = extractorFor(n);
-      const count = n.demand > 1e-9 ? Math.max(1, Math.ceil(n.demand / ex.rate - 1e-9)) : 0;
-      for (let i = 0; i < count; i++) {
-        add({ id: 'm' + seq, itemClass: n.itemClass, idx: i, count,
-          rate: ex.rate, label: ex.label, power: ex.power, demand: n.demand,
-          recipe: null, isRoot: n.isRoot, depth: 0, x: 0, y: 0, seq: seq++ });
-      }
-    } else if (n.recipe && n.recipe.building && n.machines > 0) {
-      const per = n.output / n.machines;
-      for (let i = 0; i < n.machines; i++) {
-        add({ id: 'm' + seq, itemClass: n.itemClass, idx: i, count: n.machines,
-          rate: per, label: n.recipe.building, power: n.recipe.power || 0, demand: n.demand,
-          recipe: n.recipe, isRoot: n.isRoot, depth: 0, x: 0, y: 0, seq: seq++ });
-      }
-    } else if (n.demand > 1e-9) {
-      // needed but not produced anywhere in this plan — source marker
-      add({ id: 'm' + seq, itemClass: n.itemClass, idx: 0, count: 1,
-        rate: 0, label: 'no factory recipe', power: 0, demand: n.demand,
-        recipe: null, isRoot: n.isRoot, depth: 0, x: 0, y: 0, seq: seq++ });
+      Object.assign(g, { count: Math.max(1, Math.ceil(n.demand / ex.rate - 1e-9)),
+        rate: ex.rate, label: ex.label, power: ex.power });
+    } else if (n.recipe && n.machines > 0) {
+      Object.assign(g, { count: n.machines, rate: n.output / n.machines, recipe: n.recipe,
+        label: n.recipe.building, power: n.recipe.power || 0 });
+      edges.forEach(e => {
+        if (e.kind === 'ingredient' && e.to === n.itemClass && e.from !== e.to && live.has(e.from)) {
+          g.inputs.push({ item: e.from, from: e.from, rate: e.rate });
+        }
+        // The plan's totals never count byproducts as supply, so they leave as loose ends.
+        if (e.kind === 'byproduct' && e.from === n.itemClass) g.outs.push({ item: e.to, rate: e.rate, stub: true });
+      });
+    }
+    if (g.rate) g.spare = g.rate * g.count - n.demand;
+    groups.push(g);
+    if (n.isRoot) {
+      groups.push({ id: 'out:' + n.itemClass, itemClass: n.itemClass, recipe: null, isOutput: true,
+        demand: n.request, count: 1, rate: n.request, power: 0, label: 'Output', spare: 0,
+        inputs: [{ item: n.itemClass, from: n.itemClass, rate: n.request }], outs: [] });
     }
   });
-
-  // ---- Belt streams with GLOBAL producer capacity ----
-  // Each machine's output pool (per item) is shared across every stream it feeds,
-  // so a machine is never double-booked and none is orphaned.
-  const pools = new Map(); // 'machineId|itemClass' -> units/min still available
-  machines.forEach(m => {
-    if (rawClasses.has(m.itemClass)) { pools.set(m.id + '|' + m.itemClass, m.rate); return; }
-    if (!m.recipe) return;
-    pools.set(m.id + '|' + m.itemClass, m.rate);
-    m.recipe.products.forEach(p => {
-      if (p.item !== m.itemClass) pools.set(m.id + '|' + p.item, p.amount * (60 / m.recipe.dur) * (m.clock ?? 1));
-    });
-  });
-
-  const streams = [];
-  logical.edges.forEach(e => {
-    const prod = logical.nodes.find(x => x.itemClass === e.from);
-    const cons = logical.nodes.find(x => x.itemClass === e.to);
-    if (!prod || !cons || !prod.machineList.length || !cons.machineList.length) return;
-    if (!cons.recipe) return;
-    if (e.kind === 'byproduct' && !prod.recipe) return;
-    const consCpm = 60 / cons.recipe.dur;
-    const item = e.kind === 'byproduct' ? cons.itemClass : prod.itemClass;
-    const needs = cons.machineList.map(m => ({ m: m.id, draw: e.amount * consCpm * (m.clock ?? 1) }));
-    const links = [];
-    let ci = 0;
-    prod.machineList.forEach(pm => {
-      const key = pm.id + '|' + item;
-      let cap = pools.get(key) || 0;
-      if (cap <= 1e-9) return;
-      while (cap > 1e-9) {
-        while (ci < needs.length && needs[ci].draw <= 1e-9) ci++;
-        if (ci >= needs.length) break;
-        const give = Math.min(cap, needs[ci].draw);
-        links.push({ prod: pm.id, cons: needs[ci].m, give });
-        cap -= give;
-        needs[ci].draw -= give;
-      }
-      pools.set(key, cap);
-    });
-    if (links.length) {
-      streams.push({ kind: e.kind, links, prodItem: prod.itemClass, consItem: cons.itemClass });
-    }
-  });
-
-  // Surplus: output a machine produces that never rejoins the line (root products
-  // are the request itself, not surplus)
-  const surplus = [];
-  machines.forEach(m => {
-    if (m.isRoot) return;
-    if (!rawClasses.has(m.itemClass) && !m.recipe) return; // sink marker
-    const left = pools.get(m.id + '|' + m.itemClass) || 0;
-    if (left > 0.005) surplus.push({ m: m.id, amount: left });
-  });
-
-  // depth = longest belt chain from a raw source. The machine graph can contain
-  // cycles (e.g. Quantum Encoder recipes produce Dark Matter Residue as a byproduct,
-  // which feeds back into the ingredient chain that makes their inputs), so plain
-  // longest-path relaxation runs away around the cycle. Condense strongly connected
-  // components (Tarjan) and run longest-path on the condensation instead. Acyclic
-  // graphs are unaffected (every SCC is a singleton).
-  const adj = new Map(machines.map(m => [m.id, []]));
-  streams.forEach(st => st.links.forEach(l => adj.get(l.prod).push(l.cons)));
-  let tCounter = 0;
-  const tIndex = new Map(), tLow = new Map(), onStack = new Set();
-  const compOf = new Map(), comps = [], tStack = [];
-  const strongConnect = (v) => {
-    tIndex.set(v, tCounter); tLow.set(v, tCounter); tCounter++;
-    tStack.push(v); onStack.add(v);
-    for (const w of adj.get(v)) {
-      if (!tIndex.has(w)) { strongConnect(w); tLow.set(v, Math.min(tLow.get(v), tLow.get(w))); }
-      else if (onStack.has(w)) { tLow.set(v, Math.min(tLow.get(v), tIndex.get(w))); }
-    }
-    if (tLow.get(v) === tIndex.get(v)) {
-      const comp = [];
-      let w;
-      do { w = tStack.pop(); onStack.delete(w); compOf.set(w, comps.length); comp.push(w); } while (w !== v);
-      comps.push(comp);
-    }
-  };
-  machines.forEach(m => { if (!tIndex.has(m.id)) strongConnect(m.id); });
-  // condensation (always a DAG): comp -> set of comps
-  const compAdj = comps.map(() => new Set());
-  streams.forEach(st => st.links.forEach(l => {
-    const a = compOf.get(l.prod), b = compOf.get(l.cons);
-    if (a !== b) compAdj[a].add(b);
-  }));
-  // longest path over the condensation (Kahn topological order)
-  const indeg = comps.map(() => 0);
-  compAdj.forEach((set, ci) => set.forEach(cj => indeg[cj]++));
-  const queue = comps.map((_, ci) => ci).filter(ci => indeg[ci] === 0);
-  const compDepth = comps.map(() => 0);
-  for (let qi = 0; qi < queue.length; qi++) {
-    const ci = queue[qi];
-    compAdj[ci].forEach(cj => {
-      if (compDepth[cj] < compDepth[ci] + 1) compDepth[cj] = compDepth[ci] + 1;
-      if (--indeg[cj] === 0) queue.push(cj);
-    });
-  }
-  machines.forEach(m => { m.depth = compDepth[compOf.get(m.id)]; });
-
-  return { machines, streams, surplus };
+  return groups;
 }
 
-const MH = { W: 178, H: 46, COL: 290, GAP: 26 };
-const ROUT = { W: 48, H: 30 }; // splitter/merger routing node size
-
-function machineLayout(graph) {
-  const { machines, streams } = graph;
-  const byId = new Map(machines.map(m => [m.id, m]));
-  const layers = new Map();
-  machines.forEach(m => {
-    if (!layers.has(m.depth)) layers.set(m.depth, []);
-    layers.get(m.depth).push(m);
-  });
-  const maxD = Math.max(0, ...[...layers.keys()]);
-  const neigh = new Map(machines.map(m => [m.id, []]));
-  streams.forEach(st => {
-    st.links.forEach(l => {
-      neigh.get(l.prod).push(byId.get(l.cons));
-      neigh.get(l.cons).push(byId.get(l.prod));
-    });
-  });
-
-  // order each layer: group machines by item, order groups by their producers'
-  // average y, keep each item's machines together
-  for (let d = 0; d <= maxD; d++) {
-    const layer = layers.get(d) || [];
-    if (!layer.length) continue;
-    const groups = new Map();
-    layer.forEach(m => {
-      if (!groups.has(m.itemClass)) groups.set(m.itemClass, []);
-      groups.get(m.itemClass).push(m);
-    });
-    const glist = [...groups.values()];
-    glist.forEach(ms => {
-      ms.sort((a, b) => a.seq - b.seq);
-      const ps = ms.flatMap(m => neigh.get(m.id).filter(p => p.depth < d));
-      ms.bary = ps.length ? ps.reduce((s, p) => s + p.y, 0) / ps.length : -1e9 + ms[0].seq;
-    });
-    glist.sort((a, b) => (a.bary - b.bary) || a[0].itemClass.localeCompare(b[0].itemClass));
-    let cursor = 0;
-    glist.forEach(ms => ms.forEach(m => { m.y = cursor; cursor += MH.H + MH.GAP; }));
-  }
-
-  // relax: pull machines toward the mean y of their belt neighbors, keep gaps
-  for (let pass = 0; pass < 6; pass++) {
-    for (let d = 0; d <= maxD; d++) {
-      const layer = layers.get(d) || [];
-      if (!layer.length) continue;
-      const shift = layer.reduce((s, m) => {
-        const ns = neigh.get(m.id);
-        return s + (ns.length ? ns.reduce((t, p) => t + p.y, 0) / ns.length - m.y : 0);
-      }, 0) / layer.length;
-      layer.forEach(m => { m.y += shift; });
-      layer.sort((a, b) => a.y - b.y);
-      for (let i = 1; i < layer.length; i++) {
-        const need = layer[i - 1].y + MH.H + MH.GAP;
-        if (layer[i].y < need) layer[i].y = need;
-      }
-    }
-  }
-  machines.forEach(m => { m.x = m.depth * MH.COL; });
-  return graph;
+function flowNodeClass(g) {
+  if (g.isOutput) return 'fnode output';
+  if (g.isRoot) return 'fnode root';
+  if (rawClasses.has(g.itemClass)) return 'fnode raw';
+  return g.recipe ? 'fnode' : 'fnode term';
 }
 
-function flowNodeClass(n) {
-  if (n.isRoot) return 'fnode root';
-  if (rawClasses.has(n.itemClass)) return 'fnode raw';
-  if (!n.recipe || !n.recipe.building) return 'fnode term';
-  return 'fnode';
-}
+const CELL = FlowLayout.CELL;
+let flowPlaced = null, flowPlacedFor = '';
 
 function renderFlow(refit = true) {
   const svg = $('flowSvg');
   $('flowDetail').style.display = 'none';
   if (!state.requests.length) { svg.innerHTML = ''; flowGraph = null; return; }
-  flowGraph = machineLayout(buildMachineGraph());
-  // Manual layout: dragged node positions (keyed by machine id) override auto-layout
-  if (state.nodePositions && Object.keys(state.nodePositions).length) {
-    flowGraph.machines.forEach(m => {
-      const p = state.nodePositions[m.id];
-      if (p && isFinite(p.x) && isFinite(p.y)) { m.x = p.x; m.y = p.y; }
-    });
-  }
-  const { machines, streams, surplus } = flowGraph;
-  const byId = new Map(machines.map(m => [m.id, m]));
-
-  // Splitter/merger routing nodes with build capacity: one splitter fans out to at
-  // most 3 belts and one merger takes at most 3 — the machine keeps a single belt
-  // in and out, and a port carrying more cascades extra routers. machine -> top
-  // splitter -> sub-splitters -> consumers (≤3 out each); producers -> first-level
-  // mergers -> top merger -> machine (≤3 in each). Positions persist with the plan
-  // (nodePositions), keyed by router id ('S:<m>', 'S:<m>#1', 'G:<m>', …).
-  const RW = ROUT.W, RH = ROUT.H, RCG = 6; // router size + stack clearance
-  const outLinks = new Map(), inLinks = new Map();
-  streams.forEach(st => st.links.forEach(l => {
-    if (!outLinks.has(l.prod)) outLinks.set(l.prod, []);
-    outLinks.get(l.prod).push(l);
-    if (!inLinks.has(l.cons)) inLinks.set(l.cons, []);
-    inLinks.get(l.cons).push(l);
-  }));
-
-  // Output distribution tree: a splitter with n > 3 consumers keeps 3-f direct and
-  // passes f belts to sub-splitters (f = ceil((n-3)/2), capped at 3, recursing for
-  // very large ports). n = 6 -> top(1 direct) + sub(3) + sub(2).
-  const splitTree = links => {
-    if (links.length <= 3) return { direct: links, children: [] };
-    const f = Math.min(3, Math.ceil((links.length - 3) / 2));
-    const res = links.slice(3 - f);
-    const per = Math.ceil(res.length / f);
-    const children = [];
-    for (let i = 0; i < f; i++) {
-      const chunk = res.slice(i * per, Math.min(res.length, (i + 1) * per));
-      if (chunk.length) children.push(splitTree(chunk));
-    }
-    return { direct: links.slice(0, 3 - f), children };
-  };
-  // Input merge tree: each merger takes at most 3 belts and levels stack up until a
-  // single belt remains — 6 -> A(3) + B(3) -> C(A,B) -> machine, like the real build.
-  const mergeTree = links => {
-    if (links.length <= 3) return { leaves: links };
-    const k = Math.min(3, Math.ceil(links.length / 3));
-    const per = Math.ceil(links.length / k);
-    const children = [];
-    for (let i = 0; i < k; i++) {
-      const chunk = links.slice(i * per, Math.min(links.length, (i + 1) * per));
-      if (chunk.length) children.push(mergeTree(chunk));
-    }
-    return { children };
-  };
-
-  const routers = [];
-  const routerById = new Map();
-  const addRouter = r => { routers.push(r); routerById.set(r.id, r); return r; };
-  const posOf = id => {
-    const p = state.nodePositions[id];
-    return p && isFinite(p.x) && isFinite(p.y) ? p : null;
-  };
-  const passSegs = [], upSegs = []; // router-to-router belts, built after placement
-
-  machines.forEach(m => {
-    const ol = outLinks.get(m.id) || [], il = inLinks.get(m.id) || [];
-    if (ol.length > 1) {
-      const root = addRouter({ id: 'S:' + m.id, type: 'split', machineId: m.id, m, parent: null });
-      let cnt = 0;
-      const grow = (node, parent) => {
-        node.total = node.direct.reduce((t, l) => t + l.give, 0);
-        node.direct.forEach(l => { l.exitFrom = parent.id; });
-        node.children.forEach(ch => {
-          const r = addRouter({ id: `S:${m.id}#${++cnt}`, type: 'split', machineId: m.id, m, parent });
-          grow(ch, r);
-          node.total += ch.total;
-          r.total = ch.total;
-          passSegs.push({ a: parent, b: r });
-        });
-      };
-      grow(splitTree(ol), root);
-    }
-    if (il.length > 1) {
-      const root = addRouter({ id: 'G:' + m.id, type: 'merge', machineId: m.id, m, parent: null });
-      let cnt = 0;
-      const grow = (node, parent) => {
-        if (node.leaves) {
-          node.leaves.forEach(l => { l.enterTo = parent.id; });
-          node.total = node.leaves.reduce((t, l) => t + l.give, 0);
-        } else {
-          node.total = 0;
-          node.children.forEach(ch => {
-            const r = addRouter({ id: `G:${m.id}#${++cnt}`, type: 'merge', machineId: m.id, m, parent });
-            grow(ch, r);
-            node.total += ch.total;
-            upSegs.push({ a: r, b: parent });
-          });
-        }
-      };
-      grow(mergeTree(il), root);
+  const groups = buildFlowGroups();
+  // Arranging is the slow part: redo it when the plan changes, not on every drag.
+  const key = JSON.stringify([state.requests, state.overrides]);
+  if (key !== flowPlacedFor) { flowPlaced = FlowLayout.solve(groups); flowPlacedFor = key; }
+  const positions = {};
+  Object.entries(state.nodePositions || {}).forEach(([id, p]) => {
+    if (id.startsWith('B:') && p && isFinite(p.x) && isFinite(p.y)) {
+      positions[id.slice(2)] = { x: Math.round(p.x), y: Math.round(p.y) };
     }
   });
+  flowGraph = FlowLayout.route(flowPlaced, positions);
+  const { blocks, belts, routers, crossings } = flowGraph;
 
-  // Placement: top routers sit at the machine port; sub-routers stack above/below
-  // their parent in the same corridor band with 6px clearance, greedily taking the
-  // first free slot so cascade nodes never overlap each other or port routers.
-  const bands = { split: [], merge: [] };
-  const findSlot = (anchorY, band) => {
-    const step = RH + RCG;
-    const hit = y => band.some(o => y < o.bot + RCG && o.top < y + RH + RCG);
-    for (let d = 1; d <= 40; d++) {
-      const up = anchorY - d * step, down = anchorY + d * step;
-      if (!hit(up)) return up;
-      if (!hit(down)) return down;
-    }
-    // Dense corridor: walk past the grid until a free slot appears (never collide)
-    let y = anchorY + 40 * step;
-    while (hit(y)) y += step;
-    return y;
-  };
-  machines.forEach(m => {
-    const rs = routerById.get('S:' + m.id), rm = routerById.get('G:' + m.id);
-    if (rs) {
-      const p = posOf(rs.id);
-      rs.x = p ? p.x : m.x + MH.W + 5;
-      rs.y = p ? p.y : m.y + MH.H / 2 - RH / 2;
-      bands.split.push({ top: rs.y, bot: rs.y + RH });
-    }
-    if (rm) {
-      const p = posOf(rm.id);
-      rm.x = p ? p.x : m.x - RW - 5;
-      rm.y = p ? p.y : m.y + MH.H / 2 - RH / 2;
-      bands.merge.push({ top: rm.y, bot: rm.y + RH });
-    }
-  });
-  routers.forEach(r => {
-    if (!r.parent) return;
-    const band = r.type === 'split' ? bands.split : bands.merge;
-    const p = posOf(r.id);
-    r.x = r.parent.x;
-    r.y = p ? p.y : findSlot(r.parent.y, band);
-    band.push({ top: r.y, bot: r.y + RH });
-  });
-  flowGraph.routers = routers;
-
-  // Belt runs: consumer/producer belts elbow from the router that owns them (or the
-  // machine port when there is no router); router-to-router pass belts are short
-  // vertical runs carrying the subtree total.
-  const segs = [];
-  streams.forEach(st => {
-    const unit = unitOf(st.kind === 'ingredient' ? st.prodItem : st.consItem);
-    st.links.forEach(l => {
-      const o = l.exitFrom ? routerById.get(l.exitFrom) : null;
-      const e = l.enterTo ? routerById.get(l.enterTo) : null;
-      const pm = byId.get(l.prod), cm = byId.get(l.cons);
-      const hl = [l.prod, l.cons];
-      if (o) hl.push(o.id);
-      if (e) hl.push(e.id);
-      segs.push({
-        hl: hl.join(' '), p: l.prod, c: l.cons,
-        x1: o ? o.x + RW : pm.x + MH.W, y1: o ? o.y + RH / 2 : pm.y + MH.H / 2,
-        x2: e ? e.x : cm.x, y2: e ? e.y + RH / 2 : cm.y + MH.H / 2,
-        give: l.give, unit, by: st.kind === 'byproduct',
-        sh: o ? o.id : 'o:' + l.prod,
-        th: e ? e.id : 'i:' + l.cons,
-      });
-    });
-  });
-  passSegs.forEach(({ a, b }) => {
-    const down = b.y > a.y;
-    segs.push({
-      hl: [a.machineId, a.id, b.id].join(' '), p: a.machineId, c: b.id,
-      x1: a.x + RW / 2, y1: down ? a.y + RH : a.y,
-      x2: b.x + RW / 2, y2: down ? b.y : b.y + RH,
-      give: b.total, unit: unitOf(a.m.itemClass), by: false, vr: true,
-      sh: a.id, th: b.id,
-    });
-  });
-  upSegs.forEach(({ a, b }) => {
-    const down = b.y > a.y;
-    segs.push({
-      hl: [a.machineId, a.id, b.id].join(' '), p: a.id, c: b.id,
-      x1: a.x + RW / 2, y1: down ? a.y + RH : a.y,
-      x2: b.x + RW / 2, y2: down ? b.y : b.y + RH,
-      give: a.total, unit: unitOf(a.m.itemClass), by: false, vr: true,
-      sh: a.id, th: b.id,
-    });
-  });
-  // Trunk belts: machine -> top splitter carries the machine's total output;
-  // top merger -> machine carries the machine's total input — one belt each.
-  routers.forEach(r => {
-    if (r.parent) return;
-    const m = r.m;
-    if (r.type === 'split') {
-      const tot = (outLinks.get(m.id) || []).reduce((t, l) => t + l.give, 0);
-      segs.push({ hl: `${m.id} ${r.id}`, p: m.id, c: r.id,
-        x1: m.x + MH.W, y1: m.y + MH.H / 2, x2: r.x, y2: r.y + RH / 2,
-        give: tot, unit: unitOf(m.itemClass), by: false, sh: 'o:' + m.id, th: r.id });
-    } else {
-      const tot = (inLinks.get(m.id) || []).reduce((t, l) => t + l.give, 0);
-      segs.push({ hl: `${r.id} ${m.id}`, p: r.id, c: m.id,
-        x1: r.x + RW, y1: r.y + RH / 2, x2: m.x, y2: m.y + MH.H / 2,
-        give: tot, unit: unitOf(m.itemClass), by: false, sh: r.id, th: 'i:' + m.id });
-    }
-  });
-
-  flowGraph.segs = segs; // belt runs, for hover tooling and tests
-
-  // Fan belts across their port edges — one slice per belt, ordered by where the
-  // belt goes — so parallel runs leave at distinct heights instead of stacking
-  // collinearly at splitters, mergers and multi-belt machine ports.
-  const fanGeom = key => {
-    if (key[0] === 'S' || key[0] === 'G') {
-      const r = routerById.get(key);
-      return r ? { x: key[0] === 'S' ? r.x + RW : r.x, y: r.y, h: RH } : null;
-    }
-    const m = byId.get(key.slice(2));
-    return m ? { x: key[0] === 'o' ? m.x + MH.W : m.x, y: m.y, h: MH.H } : null;
-  };
-  const groupFan = (keySel, setY, farY) => {
-    const groups = new Map();
-    segs.forEach((s, idx) => {
-      if (s.vr) return; // vertical pass belts keep their fixed endpoints
-      const k = keySel(s);
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(idx);
-    });
-    groups.forEach((idxs, k) => {
-      if (idxs.length < 2) return;
-      const g = fanGeom(k);
-      if (!g) return;
-      idxs.sort((a, b) => farY(segs[a]) - farY(segs[b]));
-      const n = idxs.length;
-      idxs.forEach((idx, i) => { setY(segs[idx], g.y + (i + 0.5) * g.h / n); });
-    });
-  };
-  groupFan(s => s.sh, (s, y) => { s.y1 = y; }, s => s.y2);
-  groupFan(s => s.th, (s, y) => { s.y2 = y; }, s => s.y1);
-
-  // Stagger vertical runs inside each corridor. The span shrinks for short
-  // corridors (splitter -> next column) so runs stay out of machine/router boxes.
-  const gapCount = new Map(), gapSeen = new Map(), gapSpan = new Map();
-  segs.forEach(s => {
-    if (s.vr) { s.mx = s.x1; return; } // vertical pass belt: stays straight
-    s.gap = Math.round((s.x1 + s.x2) / 2);
-    gapCount.set(s.gap, (gapCount.get(s.gap) || 0) + 1);
-    const w = Math.abs(s.x2 - s.x1);
-    gapSpan.set(s.gap, Math.min(gapSpan.get(s.gap) ?? Infinity, w));
-  });
-  const MAXSPAN = Math.min(90, MH.COL - MH.W - 24);
-  segs.forEach(s => {
-    if (s.vr) return;
-    const cnt = gapCount.get(s.gap);
-    const i = gapSeen.get(s.gap) || 0;
-    gapSeen.set(s.gap, i + 1);
-    const span = Math.max(0, Math.min(MAXSPAN, gapSpan.get(s.gap) - 10));
-    const step = cnt > 1 ? span / cnt : 0;
-    s.mx = s.gap - span / 2 + step * (i + 0.5);
-  });
-  // Separate vertical runs whose stagger buckets (from different gaps) collided
-  const byMx = [...segs].filter(s => !s.vr).sort((a, b) => a.mx - b.mx);
-  for (let i = 1; i < byMx.length; i++) {
-    const a = byMx[i - 1], b = byMx[i];
-    if (b.mx - a.mx < 2.5) {
-      const aT = Math.min(a.y1, a.y2), aB = Math.max(a.y1, a.y2);
-      const bT = Math.min(b.y1, b.y2), bB = Math.max(b.y1, b.y2);
-      if (aT < bB && bT < aB) b.mx += 2.5 - (b.mx - a.mx);
-    }
-  }
-
-  // Circuit-diagram hops: where a vertical run crosses another belt's horizontal
-  // run, the vertical one gets a little semicircle bend marking "passes over".
-  const HR = 4.5;
-  const polys = segs.map(s => s.y1 === s.y2
-    ? [[s.x1, s.y1], [s.x2, s.y2]]
-    : [[s.x1, s.y1], [s.mx, s.y1], [s.mx, s.y2], [s.x2, s.y2]]);
-  const segX = (p1, p2, p3, p4) => {
-    const d1x = p2[0] - p1[0], d1y = p2[1] - p1[1];
-    const d2x = p4[0] - p3[0], d2y = p4[1] - p3[1];
-    const den = d1x * d2y - d1y * d2x;
-    if (Math.abs(den) < 1e-9) return null;
-    const ex = p3[0] - p1[0], ey = p3[1] - p1[1];
-    const t = (ex * d2y - ey * d2x) / den;
-    const u = (ex * d1y - ey * d1x) / den;
-    if (t < 0.03 || t > 0.97 || u < 0.03 || u > 0.97) return null;
-    return [p1[0] + t * d1x, p1[1] + t * d1y];
-  };
-  const hops = segs.map(() => []);
-  for (let i = 0; i < segs.length; i++) {
-    for (let j = i + 1; j < segs.length; j++) {
-      const A = polys[i], B = polys[j];
-      for (let a = 0; a < A.length - 1; a++) {
-        for (let b = 0; b < B.length - 1; b++) {
-          const pt = segX(A[a], A[a + 1], B[b], B[b + 1]);
-          if (!pt) continue;
-          const aV = A[a][0] === A[a + 1][0];
-          const bV = B[b][0] === B[b + 1][0];
-          if (aV && !bV) hops[i].push({ seg: a, y: pt[1] });
-          else if (bV && !aV) hops[j].push({ seg: b, y: pt[1] });
-        }
-      }
-    }
-  }
-  const hopPathD = (s, hs) => {
-    if (s.y1 === s.y2) return `M${s.x1},${s.y1} L${s.x2},${s.y2}`;
-    const down = s.y2 > s.y1;
-    const list = (hs || []).filter(h => h.seg === 1).sort((p, q) => down ? p.y - q.y : q.y - p.y);
-    let d = `M${s.x1},${s.y1} L${s.mx},${s.y1}`;
-    let cur = s.y1;
-    list.forEach(h => {
-      if (Math.abs(h.y - cur) < 2 * HR + 1.5) return; // too close to the previous hop
-      const pre = h.y - HR * (down ? 1 : -1);
-      const post = h.y + HR * (down ? 1 : -1);
-      d += ` L${s.mx},${pre}`;
-      d += ` A${HR},${HR} 0 0,${down ? 1 : 0} ${s.mx},${post}`;
-      cur = post;
-    });
-    d += ` L${s.mx},${s.y2} L${s.x2},${s.y2}`;
-    return d;
-  };
-
-  const segHtml = segs.map((s, i) => {
-    const cls = 'fedge' + (s.by ? ' by' : '');
-    const d = hopPathD(s, hops[i]);
-    const ly = (s.y1 === s.y2 ? s.y1 - 6 : (s.y1 + s.y2) / 2) - 5;
-    return `<g class="fseg" data-hl="${s.hl}">` +
-      `<path class="${cls}" d="${d}"/>` +
-      `<text class="felabel" x="${s.mx}" y="${ly}" text-anchor="middle">${fmt(s.give)} ${s.unit} · ${beltLabel(s.give)}</text></g>`;
-  });
-
-  // Draggable splitter/merger routing nodes
-  const routerHtml = routers.map(r => {
-    const label = r.type === 'split' ? 'Splitter' : 'Merger';
-    return `<g class="fnode router ${r.type}" data-m="${r.id}" transform="translate(${r.x},${r.y})">
-      <rect width="${RW}" height="${RH}" rx="6"/>
-      <text x="${RW / 2}" y="${RH / 2 + 4}" text-anchor="middle">${label}</text>
+  const hops = belts.map(() => []);
+  crossings.forEach(c => hops[c.over].push(c));
+  const tags = set => [...set].join(' ');
+  const beltHtml = belts.map((b, i) => {
+    const d = beltPath(b.points, hops[i]);
+    const cls = (b.stub ? ' by' : '') + (FLUID_ITEMS.has(b.item) ? ' fluid' : '');
+    return `<g class="fseg" data-hl="${tags(b.groups)}"><path class="rail" d="${d}"/><path class="fedge${cls}" d="${d}"/></g>`;
+  }).join('');
+  const routerHtml = routers.map((r, i) => {
+    const split = r.type === 'split', fluid = FLUID_ITEMS.has(r.item);
+    const name = fluid ? 'Pipe junction' : split ? 'Splitter' : 'Merger';
+    return `<g class="fnode router ${r.type}" data-r="${i}" data-hl="${tags(r.groups)}" transform="translate(${r.x * CELL},${r.y * CELL}) rotate(${r.dir * 90})">
+      <title>${name}: ${itemName(r.item)}</title>
+      <path class="housing" d="${split ? 'M-11 -6H-6V-11H6V-6H11V6H6V11H-6V6H-11Z' : 'M-11 -6L-6 -11H6L11 -6V6L6 11H-6L-11 6Z'}"/>
+      <path class="junction" d="${split ? 'M-5 0H5M0 -5V5' : 'M-5 0H5M1 -4L5 0L1 4'}"/>
     </g>`;
   }).join('');
-
-  // Surplus stubs: output that never rejoins the line (dashed, always labeled)
-  surplus.forEach(sp => {
-    const m = byId.get(sp.m);
-    const y = m.y + MH.H / 2, x1 = m.x + MH.W;
-    segHtml.push(`<g class="fseg" data-hl="${sp.m}">` +
-      `<path class="fedge surplus" d="M${x1},${y} L${x1 + 28},${y}"/>` +
-      `<circle class="fsurplus" cx="${x1 + 33}" cy="${y}" r="4"/>` +
-      `<text class="felabel surplus" x="${x1 + 33}" y="${y - 9}" text-anchor="middle">+${fmt(sp.amount)} surplus</text></g>`);
-  });
-
-  const nodeHtml = machines.map(machineBox).join('');
-  svg.innerHTML = `<g id="flowRoot">${segHtml.join('')}${routerHtml}${nodeHtml}</g>`;
+  const nodeHtml = blocks.map(b => b.machines.map(m => machineBox(b, m)).join('')).join('');
+  svg.innerHTML = `<g id="flowRoot">${beltHtml}${routerHtml}${nodeHtml}${beltLabels(flowGraph)}</g>`;
   if (refit) flowFit(); else applyFlowView();
   wireFlow(svg);
 }
 
-// one box = one physical machine
-function machineBox(m) {
-  const name = itemName(m.itemClass);
-  const short = name.length > 20 ? name.slice(0, 19) + '…' : name;
-  const unit = unitOf(m.itemClass);
-  const l1 = `${short}${m.count > 1 ? ' #' + (m.idx + 1) : ''}${m.isRoot ? ' ▶' : ''}`;
-  let l2;
-  if (m.rate > 0) {
-    const pw = m.power * (m.clock ?? 1);
-    l2 = `${m.label} · ${fmt(m.rate)} ${unit}${pw ? ' · ' + fmtPower(pw) : ''}`;
-    if ((m.clock ?? 1) < 0.995) l2 += ` · ${Math.round((m.clock ?? 1) * 100)}%`;
-  } else if (m.label === 'no factory recipe') {
-    l2 = `${fmt(m.demand)} ${unit} needed · source elsewhere`;
-  } else {
-    l2 = `${fmt(m.demand)} ${unit} needed`;
+// Rounded belt path; a vertical run hops over each belt it crosses.
+function beltPath(points, hops) {
+  const px = points.map(([x, y]) => [x * CELL, y * CELL]);
+  const HOP = 7;
+  let d = `M${px[0]}`;
+  for (let i = 1; i < px.length; i++) {
+    const [x0, y0] = px[i - 1], [x, y] = px[i], next = px[i + 1];
+    const dy = Math.sign(y - y0), dx = Math.sign(x - x0);
+    if (dy) {
+      hops.filter(h => h.x * CELL === x && (h.y * CELL - y0) * (h.y * CELL - y) < 0)
+        .sort((a, b) => dy * (a.y - b.y))
+        .forEach(h => {
+          d += ` V${h.y * CELL - HOP * dy} A${HOP},${HOP} 0 0,${dy > 0 ? 1 : 0} ${x},${h.y * CELL + HOP * dy}`;
+        });
+    }
+    if (!next) { d += ` L${x},${y}`; break; }
+    const r = Math.min(8, Math.hypot(x - x0, y - y0) / 2, Math.hypot(next[0] - x, next[1] - y) / 2);
+    d += ` L${x - dx * r},${y - dy * r} Q${x},${y} ${x + Math.sign(next[0] - x) * r},${y + Math.sign(next[1] - y) * r}`;
   }
-  if (l2.length > 44) l2 = l2.slice(0, 43) + '…';
-  return `<g class="${flowNodeClass(m)}" data-m="${m.id}" transform="translate(${m.x},${m.y})">
-    <rect width="${MH.W}" height="${MH.H}" rx="8"/>
-    <text x="10" y="18">${l1}</text>
-    <text class="sub" x="10" y="36">${l2}</text>
+  return d;
+}
+
+// The belt leaving each block names its item and rate; the other belts show theirs on
+// hover or with "belt labels" on. Labels look for a clear spot along their own belt.
+function beltLabels({ blocks, belts }) {
+  const taken = blocks.flatMap(b => b.machines.map(m => (
+    { x0: (b.x + m.x) * CELL, x1: (b.x + m.x + m.w) * CELL, y0: (b.y + m.y) * CELL, y1: (b.y + m.y + m.h) * CELL })));
+  const named = new Set();
+  const order = belts.map((b, i) => i).sort((a, z) => belts[z].flow - belts[a].flow);
+  return order.map(i => {
+    const b = belts[i];
+    if (b.stub && !b.stubEnd) return '';
+    const toOutput = b.groups.size === 2 && [...b.groups].some(id => id.startsWith('out:')); // the box says it
+    const main = b.stubEnd || (b.trunk && !named.has(b.item) && !toOutput);
+    if (main && !b.stub) named.add(b.item);
+    const rate = `${fmt(b.flow)} ${unitOf(b.item)}`;
+    const tier = FLUID_ITEMS.has(b.item) ? '' : beltLabel(b.flow);
+    const text = b.stub ? `${fmt(b.flow)} ${itemName(b.item)} byproduct`
+      : main ? `${fmt(b.flow)} ${itemName(b.item)}${tier.startsWith('×') ? ` · ${tier}` : ''}`
+      : tier ? `${rate} · ${tier}` : rate;
+    const w = text.length * 5.9 + 6;
+    let best = null;
+    for (let k = 1; k < b.points.length; k++) {
+      const [x1, y1] = b.points[k - 1], [x2, y2] = b.points[k];
+      const len = Math.abs(x2 - x1) + Math.abs(y2 - y1);
+      for (let t = 0.5; t <= len; t += 0.5) {
+        const x = (x1 + Math.sign(x2 - x1) * t) * CELL, y = (y1 + Math.sign(y2 - y1) * t) * CELL;
+        for (const ly of [y - 8, y + 16]) {
+          const box = { x0: x - w / 2, x1: x + w / 2, y0: ly - 10, y1: ly + 3 };
+          const clash = !main ? 0 : taken.filter(o => o.x0 < box.x1 && o.x1 > box.x0 && o.y0 < box.y1 && o.y1 > box.y0).length;
+          const cost = clash * 1000 + (y1 === y2 ? 0 : 40) + (ly > y ? 5 : 0) + Math.abs(t - len / 2);
+          if (!best || cost < best.cost) best = { cost, x, ly, box };
+        }
+      }
+    }
+    if (main) taken.push(best.box);
+    return `<g class="fseg" data-hl="${[...b.groups].join(' ')}"><text class="felabel${main ? ' main' : ''}" x="${best.x}" y="${best.ly}" text-anchor="middle">${text}</text></g>`;
+  }).join('');
+}
+
+// one box = one physical machine
+function machineBox(b, m) {
+  const g = b.group, name = itemName(g.itemClass), w = m.w * CELL, h = m.h * CELL - 8;
+  const words = name.split(' ');
+  let lines = [name];
+  if (name.length > 18 && words.length > 1) {
+    const cut = words.map((_, i) => i).slice(1).sort((p, q) =>
+      Math.abs(words.slice(0, p).join(' ').length - name.length / 2) -
+      Math.abs(words.slice(0, q).join(' ').length - name.length / 2))[0];
+    lines = [words.slice(0, cut).join(' '), words.slice(cut).join(' ')];
+  }
+  const rate = `${fmt(g.rate || g.demand)} ${unitOf(g.itemClass)}${g.rate ? '' : ' needed'}`;
+  const spare = g.spare > 0.005 && m.idx === g.count - 1 ? `<tspan class="spare"> · ${fmt(g.spare)} spare</tspan>` : '';
+  const ports = m.ports.map(p =>
+    `<path class="port" transform="translate(${(p.x - m.x) * CELL},${(p.y - m.y) * CELL - 4}) rotate(${p.dir * 90})" d="M-4 -6H1L6 0L1 6H-4Z"/>`).join('');
+  const gap = lines.length > 1 && h < 70 ? 12 : 14;
+  const top = h / 2 + 3 - gap * (lines.length + 1) / 2;
+  return `<g class="${flowNodeClass(g)}" data-building="${g.label}" data-b="${b.id}" data-m="${m.idx}" data-hl="${b.id}" transform="translate(${(b.x + m.x) * CELL},${(b.y + m.y) * CELL + 4})">
+    <title>${name}${g.count > 1 ? ' #' + (m.idx + 1) : ''} · ${g.label} · ${rate}</title>
+    <rect width="${w}" height="${h}" rx="${g.label === 'Constructor' ? 10 : 3}"/>${ports}
+    <g transform="translate(${w / 2},${top})" text-anchor="middle">
+      <text class="sub" y="0">${g.label}</text>
+      ${lines.map((t, i) => `<text y="${(i + 1) * gap}">${t}</text>`).join('')}
+      <text class="rate" y="${(lines.length + 1) * gap}">${rate}${spare}</text>
+    </g>
   </g>`;
 }
 
 function flowBBox() {
-  const ms = flowGraph.machines;
-  const rs = flowGraph.routers || [];
-  const xs = ms.map(m => m.x).concat(rs.map(r => r.x));
-  const ys = ms.map(m => m.y).concat(rs.map(r => r.y));
-  return {
-    minX: Math.min(...xs), minY: Math.min(...ys),
-    maxX: Math.max(...ms.map(m => m.x + MH.W), ...rs.map(r => r.x + ROUT.W)),
-    maxY: Math.max(...ms.map(m => m.y + MH.H), ...rs.map(r => r.y + ROUT.H)),
-  };
+  const xs = [], ys = [];
+  flowGraph.blocks.forEach(b => {
+    xs.push(b.x + b.box.x0, b.x + b.box.x1);
+    ys.push(b.y + b.box.y0, b.y + b.box.y1);
+  });
+  flowGraph.belts.forEach(b => b.points.forEach(([x, y]) => { xs.push(x - 1, x + 1); ys.push(y - 1, y + 1); }));
+  return { minX: Math.min(...xs) * CELL, minY: Math.min(...ys) * CELL,
+    maxX: Math.max(...xs) * CELL, maxY: Math.max(...ys) * CELL };
 }
 
 function flowFit() {
@@ -1214,8 +795,7 @@ function flowFit() {
   const bw = bb.maxX - bb.minX, bh = bb.maxY - bb.minY;
   if (!rect.width || !bw || !bh) return;
   const k = Math.min(1.2, Math.min(rect.width / bw, rect.height / bh) * 0.95);
-  // keep it readable: below ~45% the user pans/zooms instead of squinting
-  flowView.k = Math.max(0.45, k);
+  flowView.k = Math.max(0.15, k);
   flowView.x = (rect.width - bw * flowView.k) / 2 - bb.minX * flowView.k;
   flowView.y = (rect.height - bh * flowView.k) / 2 - bb.minY * flowView.k;
   applyFlowView();
@@ -1227,31 +807,27 @@ function applyFlowView() {
     `translate(${flowView.x},${flowView.y}) scale(${flowView.k})`);
 }
 
-// ---------- manual node dragging ----------
+// ---------- manual dragging ----------
+// A block moves as one piece so its shared belts stay straight; belts re-route live.
 let flowDrag = null;   // {id, startX, startY, startCX, startCY, moved}
 let flowDragRaf = null;
-function flowNodeById(id) {
-  if (!flowGraph) return null;
-  return flowGraph.machines.find(x => x.id === id) ||
-         (flowGraph.routers || []).find(r => r.id === id) || null;
-}
 function startFlowDrag(e, id) {
-  if (e.button !== 0 || !flowGraph) return;
-  const m = flowNodeById(id);
-  if (!m) return;
+  const b = flowGraph && flowGraph.blocks.find(x => x.id === id);
+  if (e.button !== 0 || !b) return;
   e.preventDefault();
-  flowDrag = { id, startX: m.x, startY: m.y, startCX: e.clientX, startCY: e.clientY, moved: false };
+  flowDrag = { id, startX: b.x, startY: b.y, startCX: e.clientX, startCY: e.clientY, moved: false };
 }
 function flowDragMove(e) {
   if (!flowDrag || !flowGraph) return;
-  const m = flowNodeById(flowDrag.id);
-  if (!m) { flowDrag = null; return; }
   const k = flowView.k || 1;
   const dx = (e.clientX - flowDrag.startCX) / k;
   const dy = (e.clientY - flowDrag.startCY) / k;
   if (!flowDrag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return; // a click, not a drag
   flowDrag.moved = true;
-  state.nodePositions[flowDrag.id] = { x: flowDrag.startX + dx, y: flowDrag.startY + dy };
+  const to = { x: flowDrag.startX + Math.round(dx / CELL), y: flowDrag.startY + Math.round(dy / CELL) };
+  const at = state.nodePositions['B:' + flowDrag.id];
+  if (at && at.x === to.x && at.y === to.y) return;
+  state.nodePositions['B:' + flowDrag.id] = to;
   if (!flowDragRaf) {
     flowDragRaf = requestAnimationFrame(() => { flowDragRaf = null; renderFlow(false); });
   }
@@ -1328,61 +904,65 @@ function wireFlow(svg) {
   // machine nodes are recreated each render — re-attach their listeners
   const root = $('flowRoot');
   root.querySelectorAll('.fnode').forEach(g => {
-    const id = g.dataset.m;
+    const id = g.dataset.b;
+    const ids = g.dataset.hl.split(' ');
     g.addEventListener('mouseenter', () => {
-      g.classList.add('hl');
       root.classList.add('hovering');
-      // light up every belt run touching this machine (rates appear on them)
-      root.querySelectorAll(`.fseg[data-hl~="${id}"]`).forEach(s => s.classList.add('hl'));
+      // a machine lights up its block and every belt in or out; a junction, the belts it joins
+      const hit = el => {
+        const tags = el.dataset.hl.split(' ');
+        return id ? tags.includes(id) : ids.every(t => tags.includes(t)) || (el.dataset.b && ids.includes(el.dataset.b));
+      };
+      root.querySelectorAll('.fnode, .fseg').forEach(el => { if (el === g || hit(el)) el.classList.add('hl'); });
     });
     g.addEventListener('mouseleave', () => {
       root.classList.remove('hovering');
-      root.querySelectorAll('.fnode.hl').forEach(el => el.classList.remove('hl'));
-      root.querySelectorAll('.fseg.hl').forEach(el => el.classList.remove('hl'));
+      root.querySelectorAll('.hl').forEach(el => el.classList.remove('hl'));
     });
-    g.addEventListener('mousedown', e => startFlowDrag(e, id));
-    g.addEventListener('click', () => showFlowDetail(id));
+    if (id) g.addEventListener('mousedown', e => startFlowDrag(e, id));
+    g.addEventListener('click', () => (id ? showMachineDetail(id, +g.dataset.m) : showRouterDetail(+g.dataset.r)));
   });
 }
 
-function showFlowDetail(mid) {
-  const m = flowGraph.machines.find(x => x.id === mid);
-  const r = (flowGraph.routers || []).find(x => x.id === mid);
-  if (!m && !r) return;
+function showFlowDetail(title, body) {
   const el = $('flowDetail');
-  if (r && !m) {
-    const mm = flowGraph.machines.find(x => x.id === r.machineId);
-    el.innerHTML = `<strong>${r.type === 'split' ? 'Splitter' : 'Merger'}</strong><br>` +
-      `<span class="muted">Routing node for ${mm ? itemName(mm.itemClass) : 'this machine'} — drag to reposition; belts connect through it.</span>`;
-    el.style.display = 'block';
-    $('flowDetailX').onclick = () => { el.style.display = 'none'; };
-    return;
-  }
-  const name = itemName(m.itemClass);
-  let html = `<strong>${name}${m.count > 1 ? ' #' + (m.idx + 1) : ''}</strong> <span class="x" id="flowDetailX">✕</span><br>`;
-  if (m.recipe) {
-    const r = m.recipe;
-    const clk = m.clock ?? 1;
-    html += `${r.name}${r.alt ? ' <span class="warn">[ALT]</span>' : ''} — ${r.building}, ${fmt(r.dur)}s<br>`;
-    html += `This machine: ${fmt(m.rate)} ${unitOf(m.itemClass)}${m.power ? ' · ' + fmtPower(m.power * clk) : ''}${clk < 0.995 ? ` · ${Math.round(clk * 100)}% clock` : ''} · ${m.count} of this machine in the plan<br>`;
-    html += '<span class="muted">Inputs: ' + r.ingredients.map(i =>
-      `${fmt(i.amount)} ${itemName(i.item)}`).join(', ') + '</span><br>';
-    html += '<span class="muted">Outputs: ' + r.products.map(p =>
-      `${fmt(p.amount)} ${itemName(p.item)}`).join(', ') + '</span>';
-  } else if (rawClasses.has(m.itemClass)) {
-    const clk = m.clock ?? 1;
-    html += `${m.label} · ${fmt(m.rate)} ${unitOf(m.itemClass)}${m.power ? ' · ' + fmtPower(m.power * clk) : ''}${clk < 0.995 ? ` · ${Math.round(clk * 100)}% clock` : ''}<br>`;
-    html += `<span class="muted">${m.count} × this machine · plan demand ${fmt(m.demand)} ${unitOf(m.itemClass)}/min</span>`;
-  } else {
-    html += `${fmt(m.demand)} ${unitOf(m.itemClass)} needed — no factory recipe in this plan.`;
-  }
-  const inN = flowGraph.streams.reduce((s, st) => s + st.links.filter(l => l.cons === mid).length, 0);
-  const outN = flowGraph.streams.reduce((s, st) => s + st.links.filter(l => l.prod === mid).length, 0);
-  html += `<br><span class="muted">Belt runs in: ${inN} · out: ${outN}</span>`;
-  el.innerHTML = html;
+  el.innerHTML = `<strong>${title}</strong> <span class="x" id="flowDetailX">✕</span><br>${body}`;
   el.style.display = 'block';
   $('flowDetailX').onclick = () => { el.style.display = 'none'; };
 }
+
+function showRouterDetail(i) {
+  const r = flowGraph.routers[i], kind = FLUID_ITEMS.has(r.item) ? 'Pipe junction' : r.type === 'split' ? 'Splitter' : 'Merger';
+  showFlowDetail(`${kind} · ${itemName(r.item)}`, `<span class="muted">${r.ins} in · ${r.outs} out</span>`);
+}
+
+function showMachineDetail(id, idx) {
+  const g = flowGraph.blocks.find(b => b.id === id).group;
+  const unit = unitOf(g.itemClass), name = itemName(g.itemClass);
+  if (g.isOutput) { showFlowDetail(`${name} output`, `${fmt(g.demand)} ${unit} requested.`); return; }
+  if (!g.rate) { showFlowDetail(name, `${fmt(g.demand)} ${unit} needed — no factory recipe in this plan.`); return; }
+  const r = g.recipe;
+  let html = r ? `${r.name}${r.alt ? ' <span class="warn">[ALT]</span>' : ''} — ${r.building}, ${fmt(r.dur)}s<br>` : `${g.label}<br>`;
+  html += `This machine: ${fmt(g.rate)} ${unit}${g.power ? ' · ' + fmtPower(g.power) : ''}<br>`;
+  html += `All ${g.count}: ${fmt(g.rate * g.count)} ${unit}, ${fmt(g.demand)} used${g.spare > 0.005 ? `, ${fmt(g.spare)} spare` : ''}`;
+  if (r) {
+    html += '<br><span class="muted">Inputs: ' + r.ingredients.map(i => `${fmt(i.amount)} ${itemName(i.item)}`).join(', ') +
+      '<br>Outputs: ' + r.products.map(p => `${fmt(p.amount)} ${itemName(p.item)}`).join(', ') + '</span>';
+  }
+  showFlowDetail(`${name}${g.count > 1 ? ' #' + (idx + 1) : ''}`, html);
+}
+
+// A display preference, so it belongs to this browser rather than to a saved plan.
+const DARK_KEY = 'satplanner.flowDark';
+function setFlowDark(on) {
+  $('flowDark').checked = on;
+  document.querySelector('.flowcanvas').classList.toggle('dark', on);
+}
+setFlowDark(localStorage.getItem(DARK_KEY) === '1');
+$('flowDark').onchange = e => {
+  setFlowDark(e.target.checked);
+  localStorage.setItem(DARK_KEY, e.target.checked ? '1' : '0');
+};
 
 // ---------- tabs ----------
 function setTab(tab) {

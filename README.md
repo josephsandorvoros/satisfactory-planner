@@ -8,23 +8,25 @@ Personal production-chain planner for Satisfactory (game data: 1.1 snapshot, 202
   (exact + rounded up), power draw, ingredient rates, byproducts.
 - Every node has a recipe dropdown — switch between base recipes, alternate recipes
   and packaging variants; the whole chain recomputes.
-- **Flowchart tab** — machine-level buildable layout (modeled on the
-  satisfactory-calculator production planner):
+- **Flowchart tab** — machine-level buildable layout:
   - one box = one physical machine; **round-up model** — whole machines at full
-    speed, output rounded up to meet demand; the excess overflows and shows as a
-    dashed "+N surplus" stub (matches modular factory builds)
-  - one line = one conveyor belt run, routed as right-angle **elbows like pipes**
-    (parallel belts stagger their vertical runs so they don't overlap)
-  - multi-belt ports route through real draggable **splitter/merger nodes**,
-    honoring the build limit of 3 belts per router: bigger ports cascade extra
-    routers (6 inputs → two first-level mergers of 3 → a top merger → machine),
-    and every machine keeps a single belt in and out
-  - rates + belt tiers appear on hover, or on all belts via the "belt labels"
-    toggle; Miner Mk.2 is the flowchart default for solid resources
-  - pan/zoom/fit; click a machine for recipe/rate/power detail
-  - cycle-safe layout: endgame chains loop (Quantum Encoder byproducts feed back
-    into their own ingredient chain), so columns are computed via SCC condensation
-    — loop items share a column instead of blowing the graph up to hundreds wide
+    speed, output rounded up to meet demand; the last machine shows what is spare
+  - each recipe is a **block**: a row of machines sharing one belt per ingredient,
+    with a splitter (cross) or merger (arrow) beside each machine, never more than
+    3 belts in or out
+  - bigger recipes can fold into two facing columns with a shared belt between them
+  - blocks are arranged to keep crossings and belt length down, then a pathfinder
+    routes belts around them; belts never run behind a machine. Recipes with two or
+    more ingredients still need some crossings beside the machines (a conveyor lift
+    in game); they are drawn as hops
+  - belts leaving a block show item and rate; the rest show rate + belt tier on
+    hover or via "belt labels". "×2 Mk.3" means that run needs two parallel belts
+  - byproducts leave as dashed loose ends, because the plan's totals do not count
+    them as supply for other recipes
+  - Miner Mk.2 is the default for solid resources; pipes are blue
+  - optional dark background (remembered in this browser)
+  - pan/zoom/fit; click a machine for detail; drag a machine to move its whole block
+    and the belts re-route around it
 - Summary tab: produced/consumed/net per item, machines per building, total power.
 - Raw resources tab: extractor/miner counts per node purity (miners, oil extractors,
   water extractors, resource wells).
@@ -36,6 +38,8 @@ Personal production-chain planner for Satisfactory (game data: 1.1 snapshot, 202
 ## Files
 
 - `index.html` + `app.js` — the app (no build step, no dependencies)
+- `flow-layout.js` — flowchart arrangement and belt routing (no DOM); check it with
+  `node --test`
 - `data.js` — generated game data (`window.GAME_DATA`)
 - `gen_data.py` — regenerates `data.js` from `data/planning-context.json`
 - `data/planning-context.json` — raw snapshot from

@@ -85,34 +85,51 @@
   /* flowchart */
   #viewFlow { display: flex; flex-direction: column; gap: 6px; }
   .flownote { color: var(--muted); font-size: 12px; }
-  .flowcanvas { position: relative; background: var(--panel); border: 1px solid var(--border);
+  .flowcanvas { position: relative; background: repeating-conic-gradient(#f2f4f4 0 25%, #fff 0 50%) 0 0 / 32px 32px; border: 1px solid var(--border);
                 border-radius: 10px; height: 70vh; overflow: hidden; }
   #flowSvg { width: 100%; height: 100%; display: block; cursor: grab; }
   #flowSvg.panning { cursor: grabbing; }
-  .fnode rect { fill: var(--panel2); stroke: var(--accent2); stroke-width: 1.5; }
-  .fnode.raw rect { stroke: var(--green); }
-  .fnode.root rect { stroke: var(--accent); stroke-width: 2.5; }
-  .fnode.term rect { stroke: var(--muted); stroke-dasharray: 4 3; }
-  .fnode.hl rect { stroke-width: 3; }
-  .fnode { cursor: grab; }
-  .fnode text { fill: var(--text); font-size: 12px; font-weight: 600; }
-  .fnode .sub { fill: var(--muted); font-size: 10.5px; font-weight: normal; }
-  .fedge { fill: none; stroke: #46536a; stroke-width: 1.6; stroke-linejoin: round; }
-  .fglyph { fill: var(--panel2); stroke: var(--accent2); stroke-width: 1.5; }
-  .fnode.router rect { stroke: var(--accent); stroke-dasharray: 4 2; }
-  .fnode.router text { font-size: 9px; }
+  .fnode { cursor: grab; fill: #ded9ed; stroke: #27353b; stroke-width: 1.5; }
+  .fnode.raw { fill: #c4e2e1; }
+  .fnode[data-building="Smelter"], .fnode[data-building="Foundry"] { fill: #efb270; }
+  .fnode[data-building="Constructor"] { fill: #ffdb70; }
+  .fnode[data-building="Assembler"] { fill: #d9e8cb; }
+  .fnode.output { fill: #27353b; }
+  .fnode.output text { fill: #fff; }
+  .fnode.router { cursor: pointer; }
+  .fnode.root rect { stroke-width: 3; }
+  .fnode.term rect { stroke-dasharray: 4 3; }
+  .fnode.hl rect, .fnode.hl .housing { stroke: #006c9b; stroke-width: 3; }
+  .fnode text { stroke: none; fill: #19252a; font: bold 12px Arial, sans-serif; }
+  .fnode .sub { font: 9px Arial, sans-serif; text-transform: uppercase; }
+  .fnode .rate { font: 11px Arial, sans-serif; }
+  .fnode .spare { fill: #8d4e20; }
+  .housing, .port { fill: #d6e7f6; }
+  .junction, .rail, .fedge { fill: none; stroke-linejoin: round; }
+  .rail { stroke: #27353b; stroke-width: 8; }
+  .fedge { stroke: #73797d; stroke-width: 5; }
   .fedge.by { stroke: var(--purple); stroke-dasharray: 5 4; }
-  .fedge.hl { stroke: var(--accent); stroke-width: 2.6; }
-  .fedge.surplus { stroke: var(--muted); stroke-dasharray: 3 3; }
-  .fsurplus { fill: var(--muted); }
+  .fseg.hl .fedge { stroke: #00a9e0; }
+  .fedge.fluid { stroke: #4f93c4; }
   #flowRoot.hovering .fseg:not(.hl) { opacity: 0.12; }
   #flowRoot.hovering .fnode:not(.hl) { opacity: 0.5; }
-  .felabel { fill: var(--muted); font-size: 10px; }
+  .felabel { fill: #19252a; font: bold 11px Arial, sans-serif; pointer-events: none;
+             paint-order: stroke; stroke: white; stroke-width: 4; stroke-linejoin: round; }
   .fseg .felabel { opacity: 0; }
   .fseg.hl .felabel { opacity: 1; }
   #flowSvg.allabels .felabel { opacity: 1; }
-  .felabel.surplus { opacity: 1; }
-  .flowcontrols { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; z-index: 5; align-items: center; }
+  .fseg .felabel.main { opacity: 1; }
+  .flowcanvas.dark { background: repeating-conic-gradient(#171c24 0 25%, #1b212b 0 50%) 0 0 / 32px 32px; }
+  .dark .rail { stroke: #05080c; }
+  .dark .fedge { stroke: #8f99a3; }
+  .dark .fedge.fluid { stroke: #4f93c4; }
+  .dark .fseg.hl .fedge { stroke: #00a9e0; }
+  .dark .felabel { fill: #e8edf2; stroke: #171c24; }
+  .dark .fnode.output { fill: #e8edf2; }
+  .dark .fnode.output text { fill: #19252a; }
+  .dark .fnode.root rect { stroke: #f2a33a; }
+  .dark .fnode.hl rect, .dark .fnode.hl .housing { stroke: #00a9e0; }
+  .flowcontrols { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }
   .flowtoggle { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted);
                 background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; cursor: pointer; }
   .flowtoggle select { background: var(--panel); color: var(--text); border: 1px solid var(--border);
@@ -169,8 +186,7 @@
     </div>
     <div id="viewChain" class="muted">Add a production request to see the factory breakdown.</div>
     <div id="viewFlow" style="display:none">
-      <div class="flownote">Each box = one machine (whole machines, rounded up; excess overflows as a dashed "+N surplus" stub) · each line = one belt run, elbow-routed like pipes · Splitter/Merger routing nodes sit at multi-belt ports (drag them too) · hover a machine to trace its belts · drag any box to reposition it (belts follow; "reset layout" restores auto-arrange) · "belt labels" shows all rates.</div>
-      <div class="flowcanvas">
+      <div class="flownote">Each block is one recipe, with a splitter or merger beside every machine. Hover to trace its belts, click for details, drag to move the block.</div>
         <div class="flowcontrols">
           <label class="flowtoggle" title="Standard belt tier — each run shows how many of that belt it needs">belt
             <select id="beltStd">
@@ -184,11 +200,13 @@
             </select>
           </label>
           <label class="flowtoggle" title="Show rate + belt tier on every belt run"><input type="checkbox" id="allLabels"> belt labels</label>
+          <label class="flowtoggle"><input type="checkbox" id="flowDark"> dark background</label>
           <button id="flowZoomIn">+</button>
           <button id="flowZoomOut">−</button>
           <button id="flowFit">Fit</button>
           <button id="flowResetLayout" title="Clear manual node positions and re-run auto-layout">reset layout</button>
         </div>
+      <div class="flowcanvas">
         <svg id="flowSvg"></svg>
         <div class="flowdetail" id="flowDetail"></div>
       </div>
@@ -201,6 +219,7 @@
 <div id="toast"></div>
 
 <script src="data.js"></script>
+<script src="flow-layout.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
